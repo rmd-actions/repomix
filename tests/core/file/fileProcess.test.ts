@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { FileManipulator } from '../../../src/core/file/fileManipulate.js';
-import { applyLightweightTransforms, processFiles } from '../../../src/core/file/fileProcess.js';
+import {
+  applyLightweightTransforms,
+  getFileProcessMaxWorkerThreads,
+  processFiles,
+} from '../../../src/core/file/fileProcess.js';
 import type { ProcessedFile, RawFile } from '../../../src/core/file/fileTypes.js';
-import type { FileProcessTask } from '../../../src/core/file/workers/fileProcessWorker.js';
 import fileProcessWorker from '../../../src/core/file/workers/fileProcessWorker.js';
 import type { WorkerOptions } from '../../../src/shared/processConcurrency.js';
+import { inlineInitTaskRunner } from '../../testing/taskRunnerDoubles.js';
 import { createMockConfig } from '../../testing/testUtils.js';
 
 const createMockFileManipulator = (): FileManipulator => ({
@@ -19,18 +23,52 @@ const mockGetFileManipulator = (filePath: string): FileManipulator | null => {
   return null;
 };
 
-const mockInitTaskRunner = <T, R>(_options: WorkerOptions) => {
-  return {
-    run: async (task: T) => {
-      return (await fileProcessWorker(task as FileProcessTask)) as R;
-    },
-    cleanup: async () => {
-      // Mock cleanup - no-op for tests
-    },
-  };
-};
+const mockInitTaskRunner = inlineInitTaskRunner(fileProcessWorker);
 
 describe('fileProcess', () => {
+  describe('getFileProcessMaxWorkerThreads', () => {
+    it('scales the cap with the square root of the task count when compressing on Bun', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 1, true, 18)).toBe(1);
+      expect(getFileProcessMaxWorkerThreads(true, 75, true, 18)).toBe(1);
+      expect(getFileProcessMaxWorkerThreads(true, 400, true, 18)).toBe(3);
+      expect(getFileProcessMaxWorkerThreads(true, 1300, true, 18)).toBe(5);
+    });
+
+    it('never uses more than half the cores', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 18)).toBe(9);
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 8)).toBe(4);
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 4)).toBe(2);
+    });
+
+    it('rounds half the cores up on odd core counts', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 3)).toBe(2);
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 5)).toBe(3);
+    });
+
+    it('uses a second thread on two cores only for large repositories', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 400, true, 2)).toBe(1);
+      expect(getFileProcessMaxWorkerThreads(true, 1300, true, 2)).toBe(1);
+      expect(getFileProcessMaxWorkerThreads(true, 2000, true, 2)).toBe(2);
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 2)).toBe(2);
+    });
+
+    it('uses a single thread on a single core', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 8200, true, 1)).toBe(1);
+    });
+
+    it('never returns less than one thread', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 0, true, 18)).toBe(1);
+    });
+
+    it('keeps the default sizing on Node.js', () => {
+      expect(getFileProcessMaxWorkerThreads(true, 1300, false, 18)).toBeUndefined();
+    });
+
+    it('keeps the default sizing on Bun when nothing is compressed', () => {
+      expect(getFileProcessMaxWorkerThreads(false, 1300, true, 18)).toBeUndefined();
+    });
+  });
+
   describe('processFiles', () => {
     it('should process multiple files with worker path', async () => {
       const mockRawFiles: RawFile[] = [
@@ -53,6 +91,26 @@ describe('fileProcess', () => {
         { path: 'file1.js', content: 'const a = 1;' },
         { path: 'file2.js', content: 'const b = 2;' },
       ]);
+    });
+
+    it('keeps deps as the fourth positional parameter and takes the abort signal after it', async () => {
+      const seenOptions: WorkerOptions[] = [];
+      const recordingInitTaskRunner = <T, R>(options: WorkerOptions) => {
+        seenOptions.push(options);
+        return mockInitTaskRunner<T, R>(options);
+      };
+      const rawFiles: RawFile[] = [{ path: 'file1.js', content: '// comment\nconst a = 1;' }];
+      const config = createMockConfig({ output: { removeComments: true } });
+      const deps = { initTaskRunner: recordingInitTaskRunner, getFileManipulator: mockGetFileManipulator };
+      const { signal } = new AbortController();
+
+      // Pre-cancellation library call shape: (files, config, callback, deps).
+      await processFiles(rawFiles, config, () => {}, deps);
+      await processFiles(rawFiles, config, () => {}, deps, signal);
+
+      expect(seenOptions).toHaveLength(2);
+      expect(seenOptions[0].signal).toBeUndefined();
+      expect(seenOptions[1].signal).toBe(signal);
     });
 
     it('should apply all transforms in combined worker + lightweight pipeline', async () => {
@@ -145,8 +203,12 @@ describe('fileProcess', () => {
       expect(result).toEqual([{ path: 'test.js', content: 'line1\nline2\nline3' }]);
     });
 
-    it('should not remove empty lines for files without a manipulator', () => {
-      const files: ProcessedFile[] = [{ path: 'test.unknown', content: 'line1\n\nline2' }];
+    it('should remove empty lines for files without a manipulator', () => {
+      // removeEmptyLines applies to all files, not only those with a comment manipulator.
+      const files: ProcessedFile[] = [
+        { path: 'README.md', content: '# Title\n\n  \nBody\n' },
+        { path: 'Makefile', content: 'all:\n\n\techo hi' },
+      ];
       const config = createMockConfig({
         output: {
           removeEmptyLines: true,
@@ -157,7 +219,10 @@ describe('fileProcess', () => {
         getFileManipulator: mockGetFileManipulator,
       });
 
-      expect(result).toEqual([{ path: 'test.unknown', content: 'line1\n\nline2' }]);
+      expect(result).toEqual([
+        { path: 'README.md', content: '# Title\nBody' },
+        { path: 'Makefile', content: 'all:\n\techo hi' },
+      ]);
     });
 
     it('should trim content', () => {
@@ -356,7 +421,7 @@ describe('fileProcess', () => {
       expect(result[0].content).not.toMatch(/\n\n/);
     });
 
-    it('trim happens before showLineNumbers (so leading/trailing blanks do not get numbered)', () => {
+    it('showLineNumbers drops surrounding blank lines but labels lines with their source line numbers', () => {
       const files: ProcessedFile[] = [{ path: 'test.txt', content: '\n\nfoo\nbar\n\n' }];
       const config = createMockConfig({
         output: { showLineNumbers: true },
@@ -366,8 +431,60 @@ describe('fileProcess', () => {
         getFileManipulator: mockGetFileManipulator,
       });
 
-      // After trim, content is "foo\nbar" → line numbers should be just 1 and 2.
-      expect(result[0].content).toBe('1: foo\n2: bar');
+      expect(result[0].content).toBe('3: foo\n4: bar');
+    });
+
+    it('showLineNumbers keeps the indentation of the first line', () => {
+      const files: ProcessedFile[] = [{ path: 'test.py', content: '\n\n    def f():\n        pass\n' }];
+      const config = createMockConfig({
+        output: { showLineNumbers: true },
+      });
+
+      const result = applyLightweightTransforms(files, config, () => {}, {
+        getFileManipulator: mockGetFileManipulator,
+      });
+
+      expect(result[0].content).toBe('3:     def f():\n4:         pass');
+    });
+
+    it('showLineNumbers drops leading lines that trim() treats as blank', () => {
+      // Ideographic space, CRLF and form feed are whitespace to trim().
+      const files: ProcessedFile[] = [{ path: 'test.txt', content: '\u3000\r\n\f\nfoo' }];
+      const config = createMockConfig({
+        output: { showLineNumbers: true },
+      });
+
+      const result = applyLightweightTransforms(files, config, () => {}, {
+        getFileManipulator: mockGetFileManipulator,
+      });
+
+      expect(result[0].content).toBe('3: foo');
+    });
+
+    it('showLineNumbers pads to the width of the last source line number', () => {
+      const files: ProcessedFile[] = [{ path: 'test.txt', content: `${'\n'.repeat(8)}a\nb` }];
+      const config = createMockConfig({
+        output: { showLineNumbers: true },
+      });
+
+      const result = applyLightweightTransforms(files, config, () => {}, {
+        getFileManipulator: mockGetFileManipulator,
+      });
+
+      expect(result[0].content).toBe(' 9: a\n10: b');
+    });
+
+    it('showLineNumbers labels whitespace-only content as line 1', () => {
+      const files: ProcessedFile[] = [{ path: 'test.txt', content: '\n  \n' }];
+      const config = createMockConfig({
+        output: { showLineNumbers: true },
+      });
+
+      const result = applyLightweightTransforms(files, config, () => {}, {
+        getFileManipulator: mockGetFileManipulator,
+      });
+
+      expect(result[0].content).toBe('1: ');
     });
   });
 });

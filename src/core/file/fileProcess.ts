@@ -1,21 +1,58 @@
 import pc from 'picocolors';
 import type { RepomixConfigMerged } from '../../config/configSchema.js';
 import { logger } from '../../shared/logger.js';
-import { initTaskRunner } from '../../shared/processConcurrency.js';
+import { getProcessConcurrency, initTaskRunner } from '../../shared/processConcurrency.js';
 import type { RepomixProgressCallback } from '../../shared/types.js';
 import { type FileInclusionLevel, resolveFileLevel } from './fileLevelResolve.js';
-import { type FileManipulator, getFileManipulator } from './fileManipulate.js';
+import { type FileManipulator, getFileManipulator, removeEmptyLines } from './fileManipulate.js';
 import type { ProcessedFile, RawFile } from './fileTypes.js';
 import { truncateBase64Content } from './truncateBase64.js';
 import type { FileProcessTask } from './workers/fileProcessWorker.js';
 
 type GetFileManipulator = (filePath: string) => FileManipulator | null;
 
+// JavaScriptCore (Bun) compiles the tree-sitter WASM separately in every worker, while V8
+// shares the compiled code across threads. Each extra worker therefore pays a fixed JIT
+// warm-up cost on Bun, so wall time behaves like `work / n + warmup * n`, which is minimized
+// at n = sqrt(work / warmup). The divisor is fitted to measurements on macOS and Linux:
+// ~400 files ran fastest with 3-4 workers, ~1,200 with 3-6 and ~8,200 with 9-11.
+const BUN_COMPRESS_TASKS_PER_SQUARED_THREAD = 75;
+
+// The JIT compiler threads need cores of their own. On Linux, once the workers occupy most
+// of the cores they starve the compiler and stay in the slow WASM interpreter: 8 workers on
+// 8 cores ran ~6x slower than 4. Half the cores was at or near the optimum on 3-18 cores.
+// On 2 cores a second worker only pays off for large repositories (it was slower up to
+// ~1,300 files and faster from ~2,000), which is where the square-root rule asks for 6+.
+const BUN_COMPRESS_DUAL_CORE_SECOND_THREAD_MIN = 6;
+
+/**
+ * Upper bound for the fileProcess worker pool, or undefined to use the default sizing.
+ * Only compression loads WASM, so removeComments-only runs keep the default.
+ */
+export const getFileProcessMaxWorkerThreads = (
+  needsCompression: boolean,
+  numOfTasks: number,
+  isBun = Boolean(process.versions.bun),
+  processConcurrency = getProcessConcurrency(),
+): number | undefined => {
+  if (!needsCompression || !isBun) {
+    return undefined;
+  }
+
+  const threadsForTasks = Math.ceil(Math.sqrt(numOfTasks / BUN_COMPRESS_TASKS_PER_SQUARED_THREAD));
+  if (processConcurrency <= 2) {
+    return threadsForTasks >= BUN_COMPRESS_DUAL_CORE_SECOND_THREAD_MIN ? Math.max(1, processConcurrency) : 1;
+  }
+
+  return Math.max(1, Math.min(threadsForTasks, Math.ceil(processConcurrency / 2)));
+};
+
 /**
  * Apply lightweight transforms on the main thread after worker processing.
  * All lightweight transforms are centralized here to avoid duplication with workers.
  *
  * Transform order: [removeComments → compress] (worker) → truncateBase64 → removeEmptyLines → trim → showLineNumbers
+ * - showLineNumbers drops surrounding blank lines itself but labels each line with its source line number.
  * - removeEmptyLines runs after removeComments so that empty lines created by comment removal are cleaned up.
  */
 export const applyLightweightTransforms = (
@@ -40,23 +77,30 @@ export const applyLightweightTransforms = (
     }
 
     if (config.output.removeEmptyLines) {
+      // Files without a comment manipulator still get their empty lines removed.
       const manipulator = deps.getFileManipulator(file.path);
-      if (manipulator) {
-        content = manipulator.removeEmptyLines(content);
-      }
+      content = manipulator ? manipulator.removeEmptyLines(content) : removeEmptyLines(content);
     }
-
-    content = content.trim();
 
     // Line numbers are suppressed for compressed files (their content is
     // restructured signatures, not line-faithful source), matching the global
     // compress behavior on a per-file basis.
     const level = fileLevels?.get(file.path) ?? resolveFileLevel(file.path, config.output);
     if (config.output.showLineNumbers && level !== 'compress') {
-      const lines = content.split('\n');
-      const padding = lines.length.toString().length;
-      const numberedLines = lines.map((line, idx) => `${(idx + 1).toString().padStart(padding)}: ${line}`);
+      // Drop leading blank lines without trim() so the first line keeps its
+      // indentation, and start numbering after them so line N stays labelled N.
+      // A blank line holds only whitespace as trim() defines it (\s, CR included).
+      const leadingBlankLines = content.match(/^(?:[^\S\n]*\n)*/)?.[0] ?? '';
+      const body = content.slice(leadingBlankLines.length).trimEnd();
+      const firstLineNumber = body === '' ? 1 : leadingBlankLines.split('\n').length;
+      const lines = body.split('\n');
+      const padding = (firstLineNumber + lines.length - 1).toString().length;
+      const numberedLines = lines.map(
+        (line, idx) => `${(firstLineNumber + idx).toString().padStart(padding)}: ${line}`,
+      );
       content = numberedLines.join('\n');
+    } else {
+      content = content.trim();
     }
 
     results[i] = { path: file.path, content };
@@ -89,6 +133,7 @@ export const processFiles = async (
     initTaskRunner,
     getFileManipulator,
   },
+  signal?: AbortSignal,
 ): Promise<ProcessedFile[]> => {
   const startTime = process.hrtime.bigint();
   let files: ProcessedFile[];
@@ -122,6 +167,8 @@ export const processFiles = async (
       numOfTasks: leveledFiles.length,
       workerType: 'fileProcess',
       runtime: 'worker_threads',
+      maxWorkerThreads: getFileProcessMaxWorkerThreads(needsCompression, leveledFiles.length),
+      signal,
     });
 
     const tasks = leveledFiles.map(

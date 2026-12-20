@@ -9,14 +9,34 @@ export interface ParseContext {
   config: RepomixConfigMerged;
 }
 
+/**
+ * Text emitted for a capture. A strategy that starts the text on a row before
+ * the captured node (e.g. a C return type on the line above a function name)
+ * returns that row with it, so parseFile can tell which rows the chunk covers.
+ */
+export type CaptureResult = string | { content: string; startRow: number } | null;
+
 export interface ParseStrategy {
   parseCapture(
     capture: { node: Node; name: string },
     lines: string[],
     processedChunks: Set<string>,
     context: ParseContext,
-  ): string | null;
+  ): CaptureResult;
 }
+
+/**
+ * Last row that holds the node's text.
+ *
+ * Some grammars (e.g. Rust doc comments, C preprocessor lines) include the
+ * trailing newline in the node, so it ends at column 0 of the next row. That
+ * row holds none of the node's text; counting it would emit the next line
+ * twice and keep the node from merging with an adjacent chunk.
+ */
+export const getNodeEndRow = (node: Node): number => {
+  const { row, column } = node.endPosition;
+  return column === 0 && row > node.startPosition.row ? row - 1 : row;
+};
 
 /**
  * Result type for parse operations
@@ -42,7 +62,7 @@ export abstract class BaseParseStrategy implements ParseStrategy {
     lines: string[],
     processedChunks: Set<string>,
     context: ParseContext,
-  ): string | null;
+  ): CaptureResult;
 
   /**
    * Helper method to get capture types from a capture name

@@ -80,11 +80,16 @@ export const createMetricsTaskRunner = (
   rootDirs: ReadonlyArray<string>,
   numOfTasks: number,
   encoding: TokenEncoding,
+  signal?: AbortSignal,
+  deps = {
+    initTaskRunner,
+  },
 ): MetricsTaskRunnerWithWarmup => {
-  const taskRunner = initTaskRunner<MetricsWorkerTask, MetricsWorkerResult>({
+  const taskRunner = deps.initTaskRunner<MetricsWorkerTask, MetricsWorkerResult>({
     numOfTasks,
     workerType: 'calculateMetrics',
     runtime: 'worker_threads',
+    signal,
   });
 
   const { maxThreads } = getWorkerThreadCount(numOfTasks);
@@ -103,6 +108,7 @@ const defaultDeps = {
   calculateOutputMetrics,
   calculateGitDiffMetrics,
   calculateGitLogMetrics,
+  initTaskRunner,
   taskRunner: undefined as MetricsTaskRunner | undefined,
 };
 
@@ -154,6 +160,8 @@ export const calculateMetrics = async (
   gitDiffResult: GitDiffResult | undefined,
   gitLogResult: GitLogResult | undefined,
   overrideDeps: Partial<typeof defaultDeps> = {},
+  // Only applies to the pool created here; an injected taskRunner carries its own.
+  signal?: AbortSignal,
 ): Promise<CalculateMetricsResult> => {
   const deps = { ...defaultDeps, ...overrideDeps };
 
@@ -162,10 +170,11 @@ export const calculateMetrics = async (
   // Initialize a single task runner for all metrics calculations
   const taskRunner =
     deps.taskRunner ??
-    initTaskRunner<MetricsWorkerTask, MetricsWorkerResult>({
+    deps.initTaskRunner<MetricsWorkerTask, MetricsWorkerResult>({
       numOfTasks: processedFiles.length,
       workerType: 'calculateMetrics',
       runtime: 'worker_threads',
+      signal,
     });
 
   try {
@@ -252,13 +261,14 @@ export const calculateMetrics = async (
     const totalCharacters = outputParts.reduce((sum, part) => sum + part.length, 0);
 
     // Build character counts for all files
-    const fileCharCounts: Record<string, number> = {};
+    // Null prototype: a plain object drops a file named `__proto__` on assignment.
+    const fileCharCounts: Record<string, number> = Object.create(null);
     for (const file of processedFiles) {
       fileCharCounts[file.path] = file.content.length;
     }
 
     // Build per-file token counts
-    const fileTokenCounts: Record<string, number> = {};
+    const fileTokenCounts: Record<string, number> = Object.create(null);
     for (const file of fileMetrics) {
       fileTokenCounts[file.path] = file.tokenCount;
     }

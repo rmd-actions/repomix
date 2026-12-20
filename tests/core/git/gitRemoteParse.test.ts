@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test } from 'vitest';
 import {
   isExplicitRemoteUrl,
   isGitHubRepository,
@@ -6,12 +6,11 @@ import {
   parseRemoteValue,
 } from '../../../src/core/git/gitRemoteParse.js';
 import { isValidRemoteValue } from '../../../src/index.js';
-
-vi.mock('../../../src/shared/logger');
+import { silenceLogger } from '../../testing/loggerDoubles.js';
 
 describe('remoteAction functions', () => {
   beforeEach(() => {
-    vi.resetAllMocks();
+    silenceLogger();
   });
 
   describe('parseRemoteValue', () => {
@@ -181,6 +180,111 @@ describe('remoteAction functions', () => {
       });
     });
 
+    test('should drop the query, fragment and percent-encoding from a subpath', () => {
+      expect(parseRemoteValue('https://gitlab.com/o/r/-/blob/main/file.ts#L10-L20', ['main']).subpath).toEqual({
+        path: 'file.ts',
+        kind: 'file',
+      });
+      expect(parseRemoteValue('https://github.com/o/r/tree/main/src?x=1', ['main']).subpath).toEqual({
+        path: 'src',
+        kind: 'directory',
+      });
+      expect(parseRemoteValue('https://github.com/o/r/tree/main/my%20dir', ['main']).subpath).toEqual({
+        path: 'my dir',
+        kind: 'directory',
+      });
+      expect(parseRemoteValue('https://github.com/o/r/tree/main#readme', ['main']).subpath).toBeUndefined();
+      expect(parseRemoteValue('https://github.com/o/r/tree/main/docs?private_token=SECRET', ['main']).subpath).toEqual({
+        path: 'docs',
+        kind: 'directory',
+      });
+    });
+
+    test('should take the subpath after the ref even when the owner or repo shares its name', () => {
+      expect(parseRemoteValue('https://github.com/main/repo/tree/main/docs', ['main']).subpath).toEqual({
+        path: 'docs',
+        kind: 'directory',
+      });
+      expect(parseRemoteValue('https://github.com/o/docs/tree/docs/x', ['docs']).subpath).toEqual({
+        path: 'x',
+        kind: 'directory',
+      });
+    });
+
+    test('should classify raw URLs as files and Bitbucket src URLs as unknown', () => {
+      expect(parseRemoteValue('https://gitlab.com/o/r/-/raw/main/README.md', ['main']).subpath).toEqual({
+        path: 'README.md',
+        kind: 'file',
+      });
+      expect(parseRemoteValue('https://bitbucket.org/o/r/src/main/README.md', ['main']).subpath).toEqual({
+        path: 'README.md',
+        kind: 'unknown',
+      });
+    });
+
+    test('should report the path after the ref as a subpath', () => {
+      expect(parseRemoteValue('https://github.com/owner/repo/tree/main/clients/client-ses', ['main'])).toEqual({
+        repoUrl: 'https://github.com/owner/repo.git',
+        remoteBranch: 'main',
+        subpath: { path: 'clients/client-ses', kind: 'directory' },
+      });
+      expect(parseRemoteValue('https://github.com/owner/repo/blob/main/src/index.ts', ['main'])).toEqual({
+        repoUrl: 'https://github.com/owner/repo.git',
+        remoteBranch: 'main',
+        subpath: { path: 'src/index.ts', kind: 'file' },
+      });
+      expect(parseRemoteValue('https://github.com/owner/repo/tree/feature/x/docs', ['main', 'feature/x'])).toEqual({
+        repoUrl: 'https://github.com/owner/repo.git',
+        remoteBranch: 'feature/x',
+        subpath: { path: 'docs', kind: 'directory' },
+      });
+    });
+
+    test('should report the subpath after a percent-encoded ref', () => {
+      // The pathname keeps the encoding; the subpath was lost when it was compared to the decoded ref.
+      expect(parseRemoteValue('https://github.com/o/r/tree/v1%2B2/src', ['v1+2'])).toEqual({
+        repoUrl: 'https://github.com/o/r.git',
+        remoteBranch: 'v1+2',
+        subpath: { path: 'src', kind: 'directory' },
+      });
+      expect(parseRemoteValue('https://github.com/o/r/blob/%E6%97%A5/docs/a.md', ['日']).subpath).toEqual({
+        path: 'docs/a.md',
+        kind: 'file',
+      });
+    });
+
+    test.each([
+      // A known branch named like the repository, owner or host is longer than the real ref.
+      ['https://github.com/facebook/react/tree/main', ['main', 'react'], 'main', undefined],
+      ['https://github.com/facebook/react/tree/main/packages', ['main', 'react'], 'main', 'packages'],
+      ['https://gitlab.com/group/project/-/tree/dev/src', ['dev', 'gitlab', 'project'], 'dev', 'src'],
+      // A known ref that appears later in the path is not the ref.
+      ['https://github.com/o/r/tree/ma/main', ['ma', 'main'], 'ma', 'main'],
+      // A percent-encoded ref with a slash was cut at its first segment.
+      ['https://github.com/o/r/tree/feat/%E6%97%A5/src', ['feat', 'feat/日'], 'feat/日', 'src'],
+      ['https://bitbucket.org/o/r/src/dev/docs/a.md', ['dev', 'docs'], 'dev', 'docs/a.md'],
+      // An owner or repository named like the kind is not the kind.
+      ['https://github.com/o/tree/tree/release/docs', ['release', 'tree'], 'release', 'docs'],
+      ['https://github.com/o/tree/tree/feature-x', ['tree', 'feature-x'], 'feature-x', undefined],
+      ['https://github.com/tree/%62lob/tree/blob/docs', ['blob'], 'blob', 'docs'],
+      // A permalink SHA is never a known ref; a branch named like a part of the path is not it.
+      ['https://github.com/o/r/blob/deadbeef/docs/tree/main/x.md', ['main'], 'deadbeef', 'docs/tree/main/x.md'],
+      ['https://github.com/o/r/blob/deadbeef/main.ts', ['main'], 'deadbeef', 'main.ts'],
+      // An encoded slash inside the ref.
+      ['https://github.com/o/r/tree/feat%2Fx/docs', ['feat', 'feat/x'], 'feat/x', 'docs'],
+      // Bitbucket Server names the ref in the query; a path segment named like a branch is a path.
+      [
+        'https://bitbucket.example.com/projects/P/repos/r/browse/docs/a.md?at=main',
+        ['main', 'docs'],
+        'main',
+        undefined,
+      ],
+    ])('should take the known ref right after the kind in %s', (url, refs, remoteBranch, subpathPath) => {
+      const parsed = parseRemoteValue(url, refs);
+      expect(parsed.remoteBranch).toBe(remoteBranch);
+      expect(parsed.subpath?.path).toBe(subpathPath);
+    });
+
     test('should get correct commit hash from url', () => {
       expect(
         parseRemoteValue(
@@ -286,6 +390,28 @@ describe('remoteAction functions', () => {
       });
     });
 
+    test.each([
+      ['blob', 'https://github.com/o/r/blob/dev/a.ts', 'dev/a.ts'],
+      ['raw', 'https://github.com/o/r/raw/dev/a.ts', 'dev/a.ts'],
+    ])('should read the ref of a GitHub %s URL instead of falling back to the default branch', (_kind, url, ref) => {
+      // An archive of the default branch would silently pack the wrong branch; with the ref
+      // the archive is tried for it, and a failed download falls back to a clone that splits
+      // ref and path with the repository's refs.
+      expect(parseGitHubRepoInfo(url)).toEqual({ owner: 'o', repo: 'r', ref });
+    });
+
+    test.each([
+      ['https://github.com/o/r/tree/v1%2B2', 'v1+2'],
+      ['https://github.com/o/r/tree/%40scope%2Fpkg%401.0', '@scope/pkg@1.0'],
+      ['https://github.com/o/r/tree/%E6%97%A5%E6%9C%AC', '日本'],
+      ['https://github.com/o/r/tree/feat/%E6%97%A5', 'feat/日'],
+      // Not valid percent-encoding: kept as it is.
+      ['https://github.com/o/r/tree/100%', '100%'],
+    ])('should decode the percent-encoded ref of %s', (url, ref) => {
+      // The archive URL encodes the ref again (v1%252B2), which would 404 and fall back to a clone.
+      expect(parseGitHubRepoInfo(url)).toEqual({ owner: 'o', repo: 'r', ref });
+    });
+
     test('should parse GitHub git URL', () => {
       const result = parseGitHubRepoInfo('https://github.com/yamadashy/repomix.git');
       expect(result).toEqual({
@@ -302,6 +428,10 @@ describe('remoteAction functions', () => {
     test('should return null for invalid URLs', () => {
       const result = parseGitHubRepoInfo('invalid-url');
       expect(result).toBeNull();
+    });
+
+    test('should return null for non-GitHub SSH URLs', () => {
+      expect(parseGitHubRepoInfo('git@gitlab.com:user/repo.git')).toBeNull();
     });
 
     test('should handle git@ URLs', () => {

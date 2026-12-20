@@ -1,6 +1,7 @@
 import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import process from 'node:process';
 import { type Options as GlobbyOptions, type GlobEntry, globby } from 'globby';
 import { minimatch } from 'minimatch';
 import type { RepomixConfigMerged } from '../../config/configSchema.js';
@@ -8,10 +9,27 @@ import { defaultIgnoreList } from '../../config/defaultIgnore.js';
 import { mapWithConcurrency } from '../../shared/asyncMap.js';
 import { RepomixError } from '../../shared/errorHandle.js';
 import { logger } from '../../shared/logger.js';
+import { toPosixPath } from '../../shared/pathUtils.js';
 import { redactUrl } from '../../shared/urlRedact.js';
 import { sortPaths } from './filePathSort.js';
+import { checkDirectoryPermissions, type PermissionCheckResult, PermissionError } from './permissionCheck.js';
 
-import { checkDirectoryPermissions, PermissionError } from './permissionCheck.js';
+// A leading `!` marks a negation; `\!` is an escaped literal `!` and is not one. Like fast-glob,
+// `!(...)` is an extglob (e.g. `!(*.ts)`) that already works as an ignore pattern, not a negation.
+export const isNegatedIgnorePattern = (pattern: string): boolean => pattern.startsWith('!') && pattern[1] !== '(';
+
+// getIgnorePatterns runs several times per run, so warn once per distinct pattern per process.
+const warnedNegatedPatterns = new Set<string>();
+
+const warnNegatedIgnorePatternOnce = (pattern: string): void => {
+  if (warnedNegatedPatterns.has(pattern)) {
+    return;
+  }
+  warnedNegatedPatterns.add(pattern);
+  logger.warn(
+    `Negated ignore pattern "${pattern}" is not supported yet and was skipped. See https://github.com/yamadashy/repomix/issues/400`,
+  );
+};
 
 export interface FileSearchResult {
   filePaths: string[];
@@ -24,14 +42,41 @@ export interface FileSearchResult {
 const EMPTY_DIR_CHECK_CONCURRENCY = 20;
 const IGNORE_CONTROL_FILE_NAMES = new Set(['.gitignore', '.ignore', '.repomixignore']);
 
+// Whether a path is an ignore-control file whose rules globby loads. Such files must stay
+// visible to the ignore machinery even when an ignore pattern also matches them.
+export const isIgnoreControlFile = (filePath: string): boolean =>
+  IGNORE_CONTROL_FILE_NAMES.has(path.posix.basename(toPosixPath(filePath)));
+
+interface FileSearchDeps {
+  stat: (filePath: string) => Promise<Stats>;
+  readdir: (dirPath: string) => Promise<string[]>;
+  readFile: (filePath: string, encoding: 'utf8') => Promise<string>;
+  realpath: (filePath: string) => Promise<string>;
+  globby: typeof globby;
+  checkDirectoryPermissions: (dirPath: string) => Promise<PermissionCheckResult>;
+}
+
+const defaultFileSearchDeps: FileSearchDeps = {
+  stat: fs.stat,
+  readdir: fs.readdir,
+  readFile: fs.readFile,
+  realpath: fs.realpath,
+  globby,
+  checkDirectoryPermissions,
+};
+
 // No per-directory ignore-pattern check is needed here. The `directories` array
 // comes from globby with the same `ignore` patterns (e.g. `dist/**`), which
 // excludes both the directory contents AND the directory entry itself.
-const findEmptyDirectories = async (rootDir: string, directories: string[]): Promise<string[]> => {
+const findEmptyDirectories = async (
+  rootDir: string,
+  directories: string[],
+  deps: FileSearchDeps,
+): Promise<string[]> => {
   const results = await mapWithConcurrency(directories, EMPTY_DIR_CHECK_CONCURRENCY, async (dir) => {
     const fullPath = path.join(rootDir, dir);
     try {
-      const entries = await fs.readdir(fullPath);
+      const entries = await deps.readdir(fullPath);
       const hasVisibleContents = entries.some((entry) => !entry.startsWith('.'));
       return hasVisibleContents ? null : dir;
     } catch (error) {
@@ -43,14 +88,14 @@ const findEmptyDirectories = async (rootDir: string, directories: string[]): Pro
 };
 
 // Check if a path is a git worktree reference file
-const isGitWorktreeRef = async (gitPath: string): Promise<boolean> => {
+const isGitWorktreeRef = async (gitPath: string, deps: FileSearchDeps): Promise<boolean> => {
   try {
-    const stats = await fs.stat(gitPath);
+    const stats = await deps.stat(gitPath);
     if (!stats.isFile()) {
       return false;
     }
 
-    const content = await fs.readFile(gitPath, 'utf8');
+    const content = await deps.readFile(gitPath, 'utf8');
     return content.startsWith('gitdir:');
   } catch {
     return false;
@@ -66,6 +111,63 @@ export const escapeGlobPattern = (pattern: string): string => {
   const escapedBackslashes = pattern.replace(/\\/g, '\\\\');
   // Then escape special characters () and [], but NOT {}
   return escapedBackslashes.replace(/[()[\]]/g, '\\$&');
+};
+
+/**
+ * Escapes a literal relative file path so that globby matches exactly that file.
+ * Unlike escapeGlobPattern (which keeps include patterns as globs), every glob
+ * metacharacter is escaped, including `{}`, `*`, `?`, `|` and `!`. `@` stays as it is: it
+ * only starts an extglob before `(`, which is escaped.
+ *
+ * fast-glob expands braces and then reads the directory glob-parent derives from the
+ * pattern, which shapes the escaping. Some characters go in an `@(\x)` group, which
+ * matches only that character but turns its path segment into a glob, so it is used in
+ * directory names only where needed (fast-glob does not follow symlinks below the start
+ * of a glob):
+ * - In the file name, backslashes, quotes, `+`, `$`, `^`, U+00A0 and U+FEFF: picomatch's
+ *   fast path escapes only the first character of runs such as `^^` or `$$` and reads `+`
+ *   after a group as a repeat, and brace expansion strips quotes and those two spaces.
+ * - In directory names, backslashes (glob-parent keeps `\\` in the directory it reads),
+ *   double quotes (picomatch drops an unpaired one), and single quotes, backticks, U+00A0
+ *   and U+FEFF when the path has braces for brace expansion to strip, and a `+` right
+ *   after a group.
+ * - glob-parent takes a pattern ending in an escaped `]` or `}` for a directory, so `x[1]`
+ *   would be read as one and fail with ENOTDIR; the final character is wrapped in `@(...)`.
+ * - On Windows a pattern must not start with `\`: that is an absolute path there, which
+ *   fast-glob matches against absolute paths only, so `\[R\]EADME.md` would select nothing. A
+ *   leading metacharacter goes in `@(...)` instead (and so does a `+` right after it). POSIX
+ *   keeps the plain escape, so a leading directory stays a static base fast-glob can enter
+ *   even when it is a symlink.
+ * A bracket class such as `[']` is not used: picomatch also matches its literal spelling.
+ * globby's convertPathToPattern is not used because on POSIX it treats an existing
+ * backslash before a metacharacter as an escape, so a literal `a\*` would match `a*`.
+ */
+export const escapeGlobLiteralPath = (filePath: string, platform: NodeJS.Platform = process.platform): string => {
+  const fileNameStart = filePath.lastIndexOf('/') + 1;
+  // A `{` before a `}` (indexOf instead of /\{.*\}/, which backtracks on long `{{{` runs).
+  const hasBraces = filePath.indexOf('{') !== -1 && filePath.lastIndexOf('}') > filePath.indexOf('{');
+  let afterLastGroup = -1;
+  const escaped = filePath.replace(/[()[\]{}*?!|]|[\\'"`+$^\u00a0\ufeff]/g, (char, offset: number) => {
+    if (/[()[\]{}*?!|]/.test(char)) {
+      if (offset > 0 || platform !== 'win32') {
+        return `\\${char}`;
+      }
+      afterLastGroup = 1;
+      return `@(\\${char})`;
+    }
+    const needsGroup =
+      offset >= fileNameStart ||
+      /[\\"]/.test(char) ||
+      (hasBraces && /['`\u00a0\ufeff]/.test(char)) ||
+      (char === '+' && offset === afterLastGroup);
+    if (!needsGroup) {
+      return char;
+    }
+    afterLastGroup = offset + 1;
+    return `@(\\${char})`;
+  });
+  // A final `]` or `}` grouped above (a one-character path) needs no second group
+  return /\\[\]}]$/.test(escaped) ? `${escaped.slice(0, -2)}@(${escaped.slice(-2)})` : escaped;
 };
 
 /**
@@ -89,12 +191,29 @@ export const normalizeGlobPattern = (pattern: string): string => {
   return pattern;
 };
 
-const toPosixPath = (value: string): string => value.replace(/\\/g, '/');
+/**
+ * Normalizes an ignore pattern into the globby/minimatch patterns that implement it.
+ *
+ * `normalizeGlobPattern` turns `**\/name` into `**\/name/**`. For a literal name that
+ * still excludes a file called `name`, but when the last segment has a wildcard
+ * (`**\/npm-debug.log*`, `**\/repomix-output.*`, `**\/.*`) the `/**` form only matches
+ * directory contents, so files like `npm-debug.log.1` slipped through. Such patterns
+ * also keep their bare form, which excludes the matching files. The `/**` form stays,
+ * so nothing excluded today becomes included.
+ */
+export const expandIgnorePattern = (pattern: string): string[] => {
+  const normalized = normalizeGlobPattern(pattern);
+  const lastSegment = pattern.slice(pattern.lastIndexOf('/') + 1);
+  if (normalized === `${pattern}/**` && /[*?[{]/.test(lastSegment)) {
+    return [pattern, normalized];
+  }
+  return [normalized];
+};
 
 // Canonical posix form of a deferred ignore pattern: forward slashes and no
-// trailing slash. Detection (isIgnoreControlFilePattern) and post-filtering
-// (filterDeferredIgnoredFiles) must share this so a pattern that is deferred is
-// also matched by the filter. Otherwise e.g. `**/.gitignore/` would be deferred
+// trailing slash. Detection (isIgnoreControlFilePattern) and the patterns handed to
+// post-filtering (filterDeferredIgnoredFiles) must share this so a pattern that is
+// deferred is also matched by the filter. Otherwise e.g. `**/.gitignore/` would be deferred
 // (dropped from globby's ignore) yet never matched here, leaking the file.
 const toPosixIgnorePattern = (pattern: string): string => toPosixPath(pattern).replace(/\/+$/, '');
 
@@ -110,14 +229,13 @@ const filterDeferredIgnoredFiles = (filePaths: string[], deferredIgnorePatterns:
   if (deferredIgnorePatterns.length === 0) {
     return filePaths;
   }
-  const posixPatterns = deferredIgnorePatterns.map(toPosixIgnorePattern);
   return filePaths.filter((filePath) => {
     const normalizedPath = toPosixPath(filePath);
     // Match the control file itself, and — for the pathological case of a
     // directory literally named `.gitignore` — its descendants too. globby
     // previously normalized `**/.gitignore` to `**/.gitignore/**` (which excludes
     // both), so matching `${pattern}/**` here preserves that behavior.
-    return !posixPatterns.some(
+    return !deferredIgnorePatterns.some(
       (pattern) =>
         minimatch(normalizedPath, pattern, { dot: true }) || minimatch(normalizedPath, `${pattern}/**`, { dot: true }),
     );
@@ -130,11 +248,12 @@ export const searchFiles = async (
   config: RepomixConfigMerged,
   explicitFiles?: string[],
   confineToBaseDir = false,
+  deps: FileSearchDeps = defaultFileSearchDeps,
 ): Promise<FileSearchResult> => {
   // Check if the path exists and get its type
   let pathStats: Stats;
   try {
-    pathStats = await fs.stat(rootDir);
+    pathStats = await deps.stat(rootDir);
   } catch (error) {
     if (error instanceof Error && 'code' in error) {
       const errorCode = (error as NodeJS.ErrnoException).code;
@@ -167,7 +286,7 @@ export const searchFiles = async (
   }
 
   // Now check directory permissions
-  const permissionCheck = await checkDirectoryPermissions(rootDir);
+  const permissionCheck = await deps.checkDirectoryPermissions(rootDir);
 
   if (permissionCheck.details?.read !== true) {
     if (permissionCheck.error instanceof PermissionError) {
@@ -182,6 +301,7 @@ export const searchFiles = async (
     const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns } = await prepareIgnoreContext(
       rootDir,
       config,
+      deps,
     );
 
     logger.trace('Ignore patterns:', adjustedIgnorePatterns);
@@ -200,9 +320,9 @@ export const searchFiles = async (
         logger.trace('[stdin mode] Explicit files (absolute):', explicitFiles);
 
         const relativePaths = explicitFiles.map((filePath) => {
-          const relativePath = path.relative(rootDir, filePath);
-          // Escape the path to handle special characters
-          return escapeGlobPattern(relativePath);
+          const relativePath = path.relative(rootDir, filePath).split(path.sep).join('/');
+          // Escape the path so it matches only this literal file, never as a glob
+          return escapeGlobLiteralPath(relativePath);
         });
 
         logger.trace('[stdin mode] Explicit files (relative, escaped):', relativePaths);
@@ -249,11 +369,13 @@ export const searchFiles = async (
       // by their Dirent type in one pass. We use `dirent.isFile()` (not `!isDirectory()`)
       // to match the previous `onlyFiles: true` semantics for symlinks and other non-file
       // non-directory entries (which are excluded in both implementations).
-      const entries: GlobEntry[] = await globby(includePatterns, {
-        ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
-        onlyFiles: false,
-        objectMode: true,
-      }).catch(handleGlobbyError);
+      const entries: GlobEntry[] = await deps
+        .globby(includePatterns, {
+          ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
+          onlyFiles: false,
+          objectMode: true,
+        })
+        .catch(handleGlobbyError);
 
       const files: string[] = [];
       const directories: string[] = [];
@@ -272,15 +394,17 @@ export const searchFiles = async (
       );
 
       const filterStartTime = Date.now();
-      emptyDirPaths = await findEmptyDirectories(rootDir, directories);
+      emptyDirPaths = await findEmptyDirectories(rootDir, directories, deps);
       const filterTime = Date.now() - filterStartTime;
       logger.debug(`[empty dirs] Filtered to ${emptyDirPaths.length} empty directories in ${filterTime}ms`);
     } else {
       filePaths = filterDeferredIgnoredFiles(
-        await globby(includePatterns, {
-          ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
-          onlyFiles: true,
-        }).catch(handleGlobbyError),
+        await deps
+          .globby(includePatterns, {
+            ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
+            onlyFiles: true,
+          })
+          .catch(handleGlobbyError),
         deferredIgnorePatterns,
       );
 
@@ -304,14 +428,14 @@ export const searchFiles = async (
       // read through by fast-glob even with followSymbolicLinks:false. Canonicalize
       // each match and drop anything outside the canonical root, or that cannot be
       // resolved at all (fail closed — an unresolvable path is never safe to pack).
-      const realRoot = await fs.realpath(rootAbs).catch(() => rootAbs);
+      const realRoot = await deps.realpath(rootAbs).catch(() => rootAbs);
       // A filesystem/drive root already ends in the separator (POSIX "/", Windows
       // "C:\"), so appending another would make the prefix "//" and reject every
       // child — build it only when the separator is missing.
       const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
       const withinRealRoot = async (rel: string): Promise<boolean> => {
         try {
-          const real = await fs.realpath(path.resolve(rootAbs, rel));
+          const real = await deps.realpath(path.resolve(rootAbs, rel));
           return real === realRoot || real.startsWith(realRootPrefix);
         } catch {
           return false;
@@ -365,6 +489,24 @@ export const parseIgnoreContent = (content: string): string[] => {
   }, []);
 };
 
+// Git matches an exclude pattern that has no slash in it against names at any depth,
+// whereas globby matches a bare pattern only at the top level of `cwd`. Without this,
+// `secret.txt` in .git/info/exclude leaves `sub/secret.txt` packed, even though the
+// identical pattern in .gitignore is respected at depth by globby's gitignore support.
+// Negations are skipped by the caller and never reach here.
+export const gitExcludePatternToGlob = (pattern: string): string => {
+  // A leading or inner slash anchors the pattern to the repository root. The exclude
+  // file is only read from `rootDir/.git`, so that root is globby's base: an inner-slash
+  // pattern already matches as-is, and a leading slash only needs dropping.
+  if (pattern.startsWith('/')) {
+    return pattern.slice(1);
+  }
+
+  const name = pattern.endsWith('/') ? pattern.slice(0, -1) : pattern;
+
+  return name.includes('/') ? pattern : `**/${pattern}`;
+};
+
 /**
  * Prepares ignore context including patterns and file patterns with git worktree handling.
  * This logic is shared across searchFiles, listDirectories, and listFiles.
@@ -376,29 +518,33 @@ export const parseIgnoreContent = (content: string): string[] => {
 const prepareIgnoreContext = async (
   rootDir: string,
   config: RepomixConfigMerged,
+  deps: FileSearchDeps,
 ): Promise<{ adjustedIgnorePatterns: string[]; ignoreFilePatterns: string[]; deferredIgnorePatterns: string[] }> => {
   const [ignorePatterns, ignoreFilePatterns] = await Promise.all([
-    getIgnorePatterns(rootDir, config),
+    getIgnorePatterns(rootDir, config, deps),
     getIgnoreFilePatterns(config),
   ]);
 
   // Keep ignore-control files visible to globby so their rules are loaded, then filter them from final file lists.
+  // Deferred patterns are kept in canonical POSIX form, except the output patterns: they are
+  // POSIX already, and their glob escapes (`out\(1\)/.gitignore`) are not separators.
+  const outputPatterns = new Set(getOutputIgnorePatterns(rootDir, config));
   const deferredIgnorePatterns: string[] = [];
   const globbyIgnorePatterns: string[] = [];
   for (const pattern of ignorePatterns) {
     if (isIgnoreControlFilePattern(pattern)) {
-      deferredIgnorePatterns.push(pattern);
+      deferredIgnorePatterns.push(outputPatterns.has(pattern) ? pattern : toPosixIgnorePattern(pattern));
     } else {
       globbyIgnorePatterns.push(pattern);
     }
   }
 
   // Normalize ignore patterns to handle trailing slashes consistently
-  const normalizedIgnorePatterns = globbyIgnorePatterns.map(normalizeGlobPattern);
+  const normalizedIgnorePatterns = globbyIgnorePatterns.flatMap(expandIgnorePattern);
 
   // Check if .git is a worktree reference
   const gitPath = path.join(rootDir, '.git');
-  const isWorktree = await isGitWorktreeRef(gitPath);
+  const isWorktree = await isGitWorktreeRef(gitPath, deps);
 
   // Modify ignore patterns for git worktree
   const adjustedIgnorePatterns = [...normalizedIgnorePatterns];
@@ -445,6 +591,8 @@ export const getIgnoreFilePatterns = async (config: RepomixConfigMerged): Promis
   //
   // .gitignore files are handled by globby's gitignore option (not ignoreFiles)
   // to properly respect parent directory .gitignore files, matching Git's behavior.
+  //
+  // These ignore files apply whether or not customPatterns is defined in the config.
 
   if (config.ignore.useDotIgnore) {
     ignoreFilePatterns.push('**/.ignore');
@@ -455,7 +603,45 @@ export const getIgnoreFilePatterns = async (config: RepomixConfigMerged): Promis
   return ignoreFilePatterns;
 };
 
-export const getIgnorePatterns = async (rootDir: string, config: RepomixConfigMerged): Promise<string[]> => {
+/**
+ * Ignore patterns for the output file (and its split parts), already in POSIX glob form.
+ * They may contain glob escapes, so they must not go through backslash normalization.
+ */
+const getOutputIgnorePatterns = (rootDir: string, config: RepomixConfigMerged): string[] => {
+  if (!config.output.filePath) {
+    return [];
+  }
+  const patterns: string[] = [];
+  const absoluteOutputPath = path.resolve(config.cwd, config.output.filePath);
+  // Normalize to POSIX separators: globby matches ignore patterns against
+  // forward-slash paths, so a nested output path (e.g. `docs/out.xml`) would
+  // stay as `docs\out.xml` on Windows and fail to self-ignore the output file.
+  const relativeToTargetPath = toPosixPath(path.relative(rootDir, absoluteOutputPath));
+
+  // The output path is a literal file name, not a glob: unescaped, `out(1).xml` or
+  // `notes{a,b}.xml` would not ignore the previous output, and `[R]EADME.md` would ignore
+  // README.md instead.
+  patterns.push(escapeGlobLiteralPath(relativeToTargetPath));
+
+  if (config.output.splitOutput) {
+    const extension = path.posix.extname(relativeToTargetPath);
+    const outputBasePath = extension ? relativeToTargetPath.slice(0, -extension.length) : relativeToTargetPath;
+    // Part numbers start at 1 with no zero padding (buildSplitOutputFilePath), so names
+    // such as `out.0.xml` or `out.01.xml` are user files and must stay packed.
+    // The base and extension are literal text, like the output path itself. They are escaped
+    // as one path, with a NUL standing in for the part number, because some escapes depend on
+    // the whole pattern (a backtick needs a group when the pattern has braces anywhere).
+    const splitOutputPattern = escapeGlobLiteralPath(`${outputBasePath}.\0${extension}`).replace('\0', '[1-9]*([0-9])');
+    patterns.push(splitOutputPattern);
+  }
+  return patterns;
+};
+
+export const getIgnorePatterns = async (
+  rootDir: string,
+  config: RepomixConfigMerged,
+  deps: Pick<FileSearchDeps, 'readFile'> = defaultFileSearchDeps,
+): Promise<string[]> => {
   const ignorePatterns = new Set<string>();
 
   // Add default ignore patterns
@@ -467,22 +653,21 @@ export const getIgnorePatterns = async (rootDir: string, config: RepomixConfigMe
   }
 
   // Add repomix output file
-  if (config.output.filePath) {
-    const absoluteOutputPath = path.resolve(config.cwd, config.output.filePath);
-    // Normalize to POSIX separators: globby matches ignore patterns against
-    // forward-slash paths, so a nested output path (e.g. `docs/out.xml`) would
-    // stay as `docs\out.xml` on Windows and fail to self-ignore the output file.
-    const relativeToTargetPath = toPosixPath(path.relative(rootDir, absoluteOutputPath));
-
-    logger.trace('Adding output file to ignore patterns:', relativeToTargetPath);
-
-    ignorePatterns.add(relativeToTargetPath);
+  for (const pattern of getOutputIgnorePatterns(rootDir, config)) {
+    logger.trace('Adding output file to ignore patterns:', pattern);
+    ignorePatterns.add(pattern);
   }
 
   // Add custom ignore patterns
   if (config.ignore.customPatterns) {
     logger.trace('Adding custom ignore patterns:', config.ignore.customPatterns);
     for (const pattern of config.ignore.customPatterns) {
+      // fast-glob does not treat a leading `!` in its ignore list as re-inclusion and would
+      // exclude the matching files instead. Skip negations until proper support lands (#400).
+      if (isNegatedIgnorePattern(pattern)) {
+        warnNegatedIgnorePatternOnce(pattern);
+        continue;
+      }
       ignorePatterns.add(pattern);
     }
   }
@@ -492,11 +677,17 @@ export const getIgnorePatterns = async (rootDir: string, config: RepomixConfigMe
     // Read .git/info/exclude file
     const excludeFilePath = path.join(rootDir, '.git', 'info', 'exclude');
     try {
-      const excludeFileContent = await fs.readFile(excludeFilePath, 'utf8');
+      const excludeFileContent = await deps.readFile(excludeFilePath, 'utf8');
       const excludePatterns = parseIgnoreContent(excludeFileContent);
 
       for (const pattern of excludePatterns) {
-        ignorePatterns.add(pattern);
+        // Skipped for the same reason as custom negations above. Git has no extglob, so
+        // every leading `!` here is a negation, `!(...)` included.
+        if (pattern.startsWith('!')) {
+          warnNegatedIgnorePatternOnce(pattern);
+          continue;
+        }
+        ignorePatterns.add(gitExcludePatternToGlob(pattern));
       }
     } catch (error) {
       // File might not exist or might not be accessible, which is fine
@@ -515,10 +706,14 @@ export const getIgnorePatterns = async (rootDir: string, config: RepomixConfigMe
  * @param config The merged configuration
  * @returns Array of directory paths relative to rootDir
  */
-export const listDirectories = async (rootDir: string, config: RepomixConfigMerged): Promise<string[]> => {
-  const { adjustedIgnorePatterns, ignoreFilePatterns } = await prepareIgnoreContext(rootDir, config);
+export const listDirectories = async (
+  rootDir: string,
+  config: RepomixConfigMerged,
+  deps: FileSearchDeps = defaultFileSearchDeps,
+): Promise<string[]> => {
+  const { adjustedIgnorePatterns, ignoreFilePatterns } = await prepareIgnoreContext(rootDir, config, deps);
 
-  const directories = await globby(['**/*'], {
+  const directories = await deps.globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyDirectories: true,
   });
@@ -534,13 +729,18 @@ export const listDirectories = async (rootDir: string, config: RepomixConfigMerg
  * @param config The merged configuration
  * @returns Array of file paths relative to rootDir
  */
-export const listFiles = async (rootDir: string, config: RepomixConfigMerged): Promise<string[]> => {
+export const listFiles = async (
+  rootDir: string,
+  config: RepomixConfigMerged,
+  deps: FileSearchDeps = defaultFileSearchDeps,
+): Promise<string[]> => {
   const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns } = await prepareIgnoreContext(
     rootDir,
     config,
+    deps,
   );
 
-  const files = await globby(['**/*'], {
+  const files = await deps.globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyFiles: true,
   });

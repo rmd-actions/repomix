@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { defaultFilePathMap } from '../../config/configSchema.js';
 import type { ProcessedFile } from '../../core/file/fileTypes.js';
@@ -49,9 +48,12 @@ const attachPackedOutputOutputSchema = z.object({
  * @returns Object containing the resolved path and detected format
  * @throws Error if the file doesn't exist or isn't a supported format
  */
-async function resolveOutputFilePath(inputPath: string): Promise<{ filePath: string; format: string }> {
+async function resolveOutputFilePath(
+  inputPath: string,
+  deps: { stat: typeof fs.stat; access: typeof fs.access },
+): Promise<{ filePath: string; format: string }> {
   try {
-    const stats = await fs.stat(inputPath);
+    const stats = await deps.stat(inputPath);
 
     if (stats.isDirectory()) {
       // If it's a directory, look for repomix output files in priority order
@@ -60,7 +62,7 @@ async function resolveOutputFilePath(inputPath: string): Promise<{ filePath: str
       for (const fileName of possibleFiles) {
         const outputFilePath = path.join(inputPath, fileName);
         try {
-          await fs.access(outputFilePath);
+          await deps.access(outputFilePath);
           const format = getFormatFromFileName(fileName);
           return { filePath: outputFilePath, format };
         } catch {
@@ -163,14 +165,26 @@ function createProcessedFiles(filePaths: string[], charCounts: Record<string, nu
 /**
  * Extract file metrics from XML format
  */
-function extractFileMetricsXml(content: string): { filePaths: string[]; fileCharCounts: Record<string, number> } {
+export function extractFileMetricsXml(content: string): {
+  filePaths: string[];
+  fileCharCounts: Record<string, number>;
+} {
   const filePaths: string[] = [];
-  const fileCharCounts: Record<string, number> = {};
-  const fileRegex = /<file path="([^"]+)">([\s\S]*?)<\/file>/g;
+  const fileCharCounts: Record<string, number> = Object.create(null);
+  // The template style writes the path and contents unescaped as
+  // `<file path="...">\n{content}\n</file>`, so a path may contain `"` or a line break and the
+  // contents may contain `</file>`. The path runs up to the `">` that closes the
+  // start tag. A newline right after the start tag (group 2) must be matched by
+  // one right before `</file>`, and that `</file>` must be followed by the next
+  // file or a closing tag. The parsable style escapes both and has no newlines,
+  // so group 2 is empty there. The path is capped at 4096 characters (PATH_MAX): a path can
+  // contain line breaks, so without a cap every unfinished `<file path="` would scan to the
+  // end of the output, which is quadratic on output with many of them.
+  const fileRegex = /<file path="((?:[^"]|"(?!>)){1,4096})">(\r?\n)?([\s\S]*?)\2<\/file>(?=\s*<(?:file path="|\/))/g;
 
   for (const match of content.matchAll(fileRegex)) {
     const filePath = match[1];
-    const fileContent = match[2];
+    const fileContent = match[3];
     filePaths.push(filePath);
     fileCharCounts[filePath] = fileContent.length;
   }
@@ -181,16 +195,21 @@ function extractFileMetricsXml(content: string): { filePaths: string[]; fileChar
 /**
  * Extract file metrics from Markdown format
  */
-function extractFileMetricsMarkdown(content: string): { filePaths: string[]; fileCharCounts: Record<string, number> } {
+export function extractFileMetricsMarkdown(content: string): {
+  filePaths: string[];
+  fileCharCounts: Record<string, number>;
+} {
   const filePaths: string[] = [];
-  const fileCharCounts: Record<string, number> = {};
+  const fileCharCounts: Record<string, number> = Object.create(null);
 
-  // Pattern: ## File: [path] followed by code block
-  const fileRegex = /## File: ([^\r\n]+)\r?\n```[^\r\n]*\r?\n([\s\S]*?)```/g;
+  // Pattern: ## File: [path] followed by code block. The fence is longer than
+  // any backtick run in the contents, so the block ends at the first line that
+  // starts with the same fence (not followed by another backtick).
+  const fileRegex = /## File: ([^\r\n]+)\r?\n(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2(?!`)/g;
 
   for (const match of content.matchAll(fileRegex)) {
     const filePath = match[1];
-    const fileContent = match[2];
+    const fileContent = match[3];
     filePaths.push(filePath);
     fileCharCounts[filePath] = fileContent.length;
   }
@@ -201,16 +220,28 @@ function extractFileMetricsMarkdown(content: string): { filePaths: string[]; fil
 /**
  * Extract file metrics from Plain text format
  */
-function extractFileMetricsPlain(content: string): { filePaths: string[]; fileCharCounts: Record<string, number> } {
+export function extractFileMetricsPlain(content: string): {
+  filePaths: string[];
+  fileCharCounts: Record<string, number>;
+} {
   const filePaths: string[] = [];
-  const fileCharCounts: Record<string, number> = {};
+  const fileCharCounts: Record<string, number> = Object.create(null);
 
-  // Pattern: separator lines with "File: [path]" followed by content
-  const fileRegex = /={16,}\r?\nFile: ([^\r\n]+)\r?\n={16,}\r?\n([\s\S]*?)(?=\r?\n={16,}\r?\n|$)/g;
+  // Pattern: separator lines with "File: [path]" followed by content and a blank
+  // line. The content ends where the next file header or the next section
+  // heading (a 64 "=" line after one to four more line breaks) starts, so a
+  // line of "=" inside the content does not end it. The renderer puts four line
+  // breaks before "End of Codebase" and fewer before the optional sections, so
+  // when one of those follows, up to three line breaks at the end of the last
+  // file are not counted. The repeats are bounded so that long runs of blank
+  // lines do not make the match quadratic.
+  const fileRegex =
+    /={16,}\r?\nFile: ([^\r\n]+)\r?\n={16,}\r?\n([\s\S]*?)(?:\r?\n\r?\n(?=={16,}\r?\nFile: |(?:\r?\n){1,4}={64}\r?\n)|$)/g;
 
   for (const match of content.matchAll(fileRegex)) {
     const filePath = match[1];
-    const fileContent = match[2].trim();
+    // A file cut off at the end of the text has no closing blank line to strip
+    const fileContent = match.index + match[0].length === content.length ? match[2].trimEnd() : match[2];
     filePaths.push(filePath);
     fileCharCounts[filePath] = fileContent.length;
   }
@@ -223,7 +254,7 @@ function extractFileMetricsPlain(content: string): { filePaths: string[]; fileCh
  */
 function extractFileMetricsJson(content: string): { filePaths: string[]; fileCharCounts: Record<string, number> } {
   const filePaths: string[] = [];
-  const fileCharCounts: Record<string, number> = {};
+  const fileCharCounts: Record<string, number> = Object.create(null);
 
   try {
     const jsonData = JSON.parse(content);
@@ -245,7 +276,15 @@ function extractFileMetricsJson(content: string): { filePaths: string[]; fileCha
 /**
  * Register the attach packed output tool with the MCP server
  */
-export const registerAttachPackedOutputTool = (mcpServer: McpServer) => {
+export const registerAttachPackedOutputTool = (
+  mcpServer: McpServer,
+  deps = {
+    stat: fs.stat,
+    access: fs.access,
+    readFile: fs.readFile,
+    formatPackToolResponse,
+  },
+) => {
   mcpServer.registerTool(
     'attach_packed_output',
     {
@@ -267,10 +306,10 @@ It will return in that case a new output ID and the updated content.`,
     async ({ path: inputPath, topFilesLength }): Promise<CallToolResult> => {
       try {
         // Resolve the path to the repomix output file
-        const { filePath: outputFilePath, format } = await resolveOutputFilePath(inputPath);
+        const { filePath: outputFilePath, format } = await resolveOutputFilePath(inputPath, deps);
 
         // Read the file content
-        const content = await fs.readFile(outputFilePath, 'utf8');
+        const content = await deps.readFile(outputFilePath, 'utf8');
 
         // Extract file paths and character counts from the content
         const { filePaths, fileCharCounts } = extractFileMetrics(content, format);
@@ -280,7 +319,8 @@ It will return in that case a new output ID and the updated content.`,
         const totalTokens = Math.floor(totalCharacters / 4); // Rough estimate of tokens
 
         // Create approximate token counts (roughly 4 chars per token)
-        const fileTokenCounts: Record<string, number> = {};
+        // Null prototype here and in the extractors: a plain object drops a file named `__proto__`.
+        const fileTokenCounts: Record<string, number> = Object.create(null);
         for (const [filePath, charCount] of Object.entries(fileCharCounts)) {
           fileTokenCounts[filePath] = Math.floor(charCount / 4);
         }
@@ -310,7 +350,7 @@ It will return in that case a new output ID and the updated content.`,
         // runs at serve time (not just here), so it stays correct even if the file
         // changes after being attached. It flags recognized secret formats; it is a
         // heuristic, not a guarantee about which file the path points at.
-        return await formatPackToolResponse(context, packResult, outputFilePath, topFilesLength, true);
+        return await deps.formatPackToolResponse(context, packResult, outputFilePath, topFilesLength, true);
       } catch (error) {
         return buildMcpToolErrorResponse(convertErrorToJson(error));
       }
