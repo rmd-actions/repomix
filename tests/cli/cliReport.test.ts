@@ -8,28 +8,17 @@ import {
   reportSummary,
   reportTopFiles,
 } from '../../src/cli/cliReport.js';
-import { reportTokenCountTree } from '../../src/cli/reporters/tokenCountTreeReporter.js';
 import type { SuspiciousFileResult } from '../../src/core/security/securityCheck.js';
 import type { PackResult } from '../../src/index.js';
 import { logger } from '../../src/shared/logger.js';
+import { tagColors } from '../testing/cliDoubles.js';
+import { silenceLogger } from '../testing/loggerDoubles.js';
 import { createMockConfig } from '../testing/testUtils.js';
-
-vi.mock('../../src/shared/logger');
-vi.mock('../../src/cli/reporters/tokenCountTreeReporter.js');
-vi.mock('picocolors', () => ({
-  default: {
-    dim: (str: string) => `DIM:${str}`,
-    green: (str: string) => `GREEN:${str}`,
-    yellow: (str: string) => `YELLOW:${str}`,
-    red: (str: string) => `RED:${str}`,
-    cyan: (str: string) => `CYAN:${str}`,
-    underline: (str: string) => `UNDERLINE:${str}`,
-  },
-}));
 
 describe('cliReport', () => {
   beforeEach(() => {
-    vi.resetAllMocks();
+    silenceLogger();
+    tagColors();
   });
 
   describe('getDisplayPath', () => {
@@ -215,8 +204,7 @@ describe('cliReport', () => {
       // separate logger.log calls — otherwise an unrelated line could satisfy each.
       const calls = (logger.log as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
       const outputLine = calls.find((line) => line.includes('skill directory'));
-      expect(outputLine).toBeDefined();
-      expect(outputLine).toContain(expectedRelative);
+      expect(outputLine).toBe(`       Output: ${expectedRelative} DIM:(skill directory)`);
     });
 
     test('should print first…last paths and part count for split outputs', () => {
@@ -246,9 +234,7 @@ describe('cliReport', () => {
       // first … last (3 parts)
       const calls = (logger.log as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
       const outputLine = calls.find((line) => line.includes('repomix-output.1.xml'));
-      expect(outputLine).toBeDefined();
-      expect(outputLine).toContain('repomix-output.3.xml');
-      expect(outputLine).toContain('3 parts');
+      expect(outputLine).toBe('       Output: repomix-output.1.xml DIM:… repomix-output.3.xml DIM:(3 parts)');
     });
 
     test('should print summary with security check disabled', () => {
@@ -438,17 +424,31 @@ describe('reportResults token count tree', () => {
   };
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    silenceLogger();
   });
 
   test('should show the tree for a zero threshold', () => {
-    reportResults('/test/project', packResult, createMockConfig({ output: { tokenCountTree: 0 } }));
+    const reportTokenCountTree = vi.fn();
+    reportResults(
+      '/test/project',
+      packResult,
+      createMockConfig({ output: { tokenCountTree: 0 } }),
+      {},
+      { reportTokenCountTree },
+    );
 
     expect(reportTokenCountTree).toHaveBeenCalledOnce();
   });
 
   test('should not show the tree when it is disabled', () => {
-    reportResults('/test/project', packResult, createMockConfig({ output: { tokenCountTree: false } }));
+    const reportTokenCountTree = vi.fn();
+    reportResults(
+      '/test/project',
+      packResult,
+      createMockConfig({ output: { tokenCountTree: false } }),
+      {},
+      { reportTokenCountTree },
+    );
 
     expect(reportTokenCountTree).not.toHaveBeenCalled();
   });

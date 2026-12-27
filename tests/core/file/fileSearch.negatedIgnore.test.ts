@@ -1,9 +1,7 @@
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getIgnorePatterns, searchFiles } from '../../../src/core/file/fileSearch.js';
 import { logger } from '../../../src/shared/logger.js';
+import { createTempDir } from '../../testing/tempDir.js';
 import { createMockConfig, writeFixture } from '../../testing/testUtils.js';
 
 // fast-glob does not support `!` re-inclusion in its ignore list and would exclude the
@@ -14,12 +12,7 @@ describe('negated custom ignore patterns', () => {
   let tmpDir: string;
 
   beforeEach(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'repomix-negated-ignore-'));
-  });
-
-  afterEach(async () => {
-    vi.restoreAllMocks();
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    tmpDir = await createTempDir('repomix-negated-ignore-');
   });
 
   it('keeps the negated file packed instead of excluding it', async () => {
@@ -70,5 +63,22 @@ describe('negated custom ignore patterns', () => {
 
     expect(filePaths).toEqual(['a.ts']);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('skips negations in .git/info/exclude and still applies the rest at any depth', async () => {
+    await writeFixture(tmpDir, {
+      '.git/info/exclude': 'secret.txt\n!exclude-keep.txt\n',
+      'secret.txt': 'x\n',
+      'sub/secret.txt': 'x\n',
+      'exclude-keep.txt': 'x\n',
+      'sub/exclude-keep.txt': 'x\n',
+    });
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    const { filePaths } = await searchFiles(tmpDir, createMockConfig());
+
+    expect(filePaths).toEqual(['sub/exclude-keep.txt', 'exclude-keep.txt']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('"!exclude-keep.txt"');
   });
 });

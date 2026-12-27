@@ -35,6 +35,8 @@ export interface ArchiveDownloadDeps {
   tarExtract: typeof tarExtract;
   createGunzip: typeof zlib.createGunzip;
   createArchiveEntryFilter: typeof createArchiveEntryFilter;
+  // Clock used to throttle progress updates; defaults to Date.now
+  now?: () => number;
 }
 
 const defaultDeps: ArchiveDownloadDeps = {
@@ -44,6 +46,7 @@ const defaultDeps: ArchiveDownloadDeps = {
   tarExtract,
   createGunzip: zlib.createGunzip,
   createArchiveEntryFilter,
+  now: Date.now,
 };
 
 /**
@@ -138,6 +141,7 @@ const downloadAndExtractArchive = async (
     const total = totalSize ? Number.parseInt(totalSize, 10) : null;
     let downloaded = 0;
     let lastProgressUpdate = 0;
+    const now = deps.now ?? Date.now;
 
     const nodeStream = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream);
 
@@ -147,9 +151,9 @@ const downloadAndExtractArchive = async (
         downloaded += chunk.length;
 
         // Update progress at most every 100ms to avoid too frequent updates
-        const now = Date.now();
-        if (onProgress && now - lastProgressUpdate > 100) {
-          lastProgressUpdate = now;
+        const currentTime = now();
+        if (onProgress && currentTime - lastProgressUpdate > 100) {
+          lastProgressUpdate = currentTime;
           onProgress({
             downloaded,
             total,
@@ -174,12 +178,18 @@ const downloadAndExtractArchive = async (
     // Stream: HTTP response -> progress tracking -> gunzip -> tar extract to disk
     // strip: 1 removes the top-level "repo-branch/" directory from archive paths
     // filter: skips binary files (e.g. images, fonts, executables) to avoid unnecessary disk I/O
+    // tar v8's extract() is not a writable stream: it reads the gunzipped chunks from `input`
+    // (any async iterable) and resolves once every entry is written, so it is the pipeline's
+    // destination function.
     const entryFilter = deps.createArchiveEntryFilter();
-    const extractStream = deps.tarExtract({
-      cwd: targetDirectory,
-      strip: 1,
-      filter: (entryPath: string) => entryFilter(entryPath),
-    });
+    const extractToDisk = async (source: AsyncIterable<Uint8Array>): Promise<void> => {
+      await deps.tarExtract({
+        cwd: targetDirectory,
+        strip: 1,
+        filter: (entryPath: string) => entryFilter(entryPath),
+        input: source,
+      });
+    };
     const gunzipStream = deps.createGunzip();
 
     try {
@@ -187,9 +197,9 @@ const downloadAndExtractArchive = async (
       // chunks, so the caller's signal is also given to the pipeline. The download
       // timeout is not, to keep extraction of an already downloaded archive unbounded.
       if (signal) {
-        await deps.pipeline(nodeStream, progressStream, gunzipStream, extractStream, { signal });
+        await deps.pipeline(nodeStream, progressStream, gunzipStream, extractToDisk, { signal });
       } else {
-        await deps.pipeline(nodeStream, progressStream, gunzipStream, extractStream);
+        await deps.pipeline(nodeStream, progressStream, gunzipStream, extractToDisk);
       }
     } finally {
       // Explicitly destroy streams to release handles.

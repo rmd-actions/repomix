@@ -35,12 +35,12 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
 
     // Function capture
     if (captureTypes.has(CaptureType.Function) || captureTypes.has(CaptureType.Method)) {
-      return this.parseFunctionDefinition(lines, startRow, endRow, processedChunks).content;
+      return this.parseFunctionDefinition(node, lines, startRow, endRow, processedChunks).content;
     }
 
     // Class capture
     if (captureTypes.has(CaptureType.Class)) {
-      return this.parseClassDefinition(lines, startRow, endRow, processedChunks).content;
+      return this.parseClassDefinition(node, lines, startRow, endRow, processedChunks).content;
     }
 
     // Type definition or import capture
@@ -71,6 +71,7 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
   }
 
   private parseFunctionDefinition(
+    node: Node,
     lines: string[],
     startRow: number,
     endRow: number,
@@ -81,9 +82,9 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
       return this.createNullResult();
     }
 
-    const signatureEndRow = this.findSignatureEnd(lines, startRow, endRow);
-    const selectedLines = lines.slice(startRow, signatureEndRow + 1);
-    const cleanedSignature = this.cleanFunctionSignature(selectedLines);
+    const cleanedSignature =
+      this.getSignatureBeforeBody(node, lines, startRow) ??
+      this.cleanFunctionSignature(lines.slice(startRow, this.findSignatureEnd(lines, startRow, endRow) + 1));
 
     if (!this.checkAndAddToProcessed(cleanedSignature, processedChunks)) {
       return this.createNullResult();
@@ -94,6 +95,54 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
     }
 
     return this.createResult(cleanedSignature);
+  }
+
+  /**
+   * Returns the source text from the start of the capture up to the function body,
+   * using the AST instead of scanning for "{" or "=>". Text heuristics break on
+   * destructured parameters (`function f({ a }) {`), inline comments after the
+   * opening brace, and arrow functions whose body is a parenthesized JSX block.
+   * Returns null when the node has no body (e.g. overload signatures), so the
+   * caller can fall back to the line-based heuristic.
+   */
+  private getSignatureBeforeBody(node: Node, lines: string[], startRow: number): string | null {
+    const body = this.findFunctionBody(node);
+    if (!body) {
+      return null;
+    }
+
+    const bodyRow = body.startPosition.row;
+    if (bodyRow < startRow || lines[bodyRow] === undefined) {
+      return null;
+    }
+
+    const signatureLines = lines.slice(startRow, bodyRow + 1);
+    const lastIndex = signatureLines.length - 1;
+    signatureLines[lastIndex] = signatureLines[lastIndex].slice(0, body.startPosition.column);
+    return signatureLines.join('\n').trim() || null;
+  }
+
+  private findFunctionBody(node: Node): Node | null {
+    // Hand-built nodes in unit tests may not implement the tree-sitter Node API
+    if (typeof node.childForFieldName !== 'function') {
+      return null;
+    }
+
+    let target: Node | null = node;
+    // `const f = () => {}` is captured as the whole declaration in the TS query
+    if (target.type === 'lexical_declaration' || target.type === 'variable_declaration') {
+      const declarators = target.namedChildren.filter((child) => child?.type === 'variable_declarator');
+      // With several declarators (`const a = () => 1, b = () => 2;`) the capture
+      // does not tell which one matched, so keep the whole line via the fallback
+      target = declarators.length === 1 ? declarators[0] : null;
+    }
+    if (!target) {
+      return null;
+    }
+
+    // Declarators, assignments and object pairs hold the function in a field
+    const fn = target.childForFieldName('value') ?? target.childForFieldName('right') ?? target;
+    return fn.childForFieldName('body');
   }
 
   private findSignatureEnd(lines: string[], startRow: number, endRow: number): number {
@@ -123,6 +172,7 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
   }
 
   private parseClassDefinition(
+    node: Node,
     lines: string[],
     startRow: number,
     endRow: number,
@@ -137,7 +187,26 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
       }
     }
 
-    const cleanedLines = selectedLines.map((line) => line.replace(/\{.*$/, '').trim());
+    // On the row where the class body starts, cut at the body, and keep the rows between the
+    // class name and the body whole: a `{` there belongs to a type (`class C<T extends {id: string}> {`).
+    // Rows before the name (decorators) drop everything from their first `{` as before;
+    // [\s\S] instead of `.`, which does not match the CR that CRLF input leaves at the end of the line
+    const classNode = this.findClassNode(node);
+    const bodyStart = classNode?.childForFieldName('body')?.startPosition;
+    const nameRow = classNode?.childForFieldName('name')?.startPosition.row;
+    const cleanedLines = selectedLines.map((line, index) => {
+      const row = startRow + index;
+      // Start at the statement holding the class when it begins on this row, so an earlier
+      // statement on the same line (`class A { x = 1; } class B {`) is not included
+      const lineStart = row === startRow && classNode ? this.getStatementStartColumn(classNode, row) : 0;
+      if (bodyStart?.row === row) {
+        return lines[row].slice(lineStart, bodyStart.column).trim();
+      }
+      if (bodyStart && nameRow !== undefined && nameRow <= row && row < bodyStart.row) {
+        return (row === startRow ? lines[row].slice(lineStart) : line).trim();
+      }
+      return line.replace(/\{[\s\S]*$/, '').trim();
+    });
     const definition = cleanedLines.join('\n').trim();
 
     if (!this.checkAndAddToProcessed(definition, processedChunks)) {
@@ -145,6 +214,29 @@ export class TypeScriptParseStrategy extends BaseParseStrategy {
     }
 
     return this.createResult(definition);
+  }
+
+  // Column where the statement containing `node` starts, climbing through wrappers such as
+  // `export` or `const K = class` that start on the same row
+  private getStatementStartColumn(node: Node, row: number): number {
+    let current = node;
+    while (
+      current.parent &&
+      current.parent.startPosition.row === row &&
+      !['program', 'statement_block', 'class_body', 'switch_case', 'switch_default'].includes(current.parent.type)
+    ) {
+      current = current.parent;
+    }
+    return current.startPosition.row === row ? current.startPosition.column : 0;
+  }
+
+  private findClassNode(node: Node): Node | null {
+    // Hand-built nodes in unit tests may not implement the tree-sitter Node API
+    if (typeof node.childForFieldName !== 'function') {
+      return null;
+    }
+    // The capture is the class declaration or its name
+    return node.childForFieldName('body') ? node : node.parent;
   }
 
   private parseTypeOrImport(

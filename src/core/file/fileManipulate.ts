@@ -12,16 +12,21 @@ const rtrimLines = (content: string): string =>
     .map((line) => line.trimEnd())
     .join('\n');
 
+// Language-agnostic, so output.removeEmptyLines also applies to files that have no
+// comment manipulator (Markdown, JSON, plain text, ...).
+export const removeEmptyLines = (content: string): string =>
+  content
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .join('\n');
+
 class BaseManipulator implements FileManipulator {
   removeComments(content: string): string {
     return content;
   }
 
   removeEmptyLines(content: string): string {
-    return content
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .join('\n');
+    return removeEmptyLines(content);
   }
 }
 
@@ -42,6 +47,34 @@ class StripCommentsManipulator extends BaseManipulator {
   }
 }
 
+// The shared `javascript` profile is regex-based and mistakes `//` or `/*` inside a regex
+// literal, a template literal, JSX text or after an empty `''` for a comment, cutting the
+// rest of the line (#2044). The opt-in `js-scanner` scans those constructs instead. `jsx`
+// must be off for `.ts`/`.mts`/`.cts`, where `<T>value` is a type assertion, not JSX.
+// `typescript` is set for every TypeScript source, JSX or not, so TypeScript-only readings
+// apply (`f<T>/x` is type arguments and a division in TypeScript, a comparison and a regex
+// in JavaScript).
+interface JsScannerOptions {
+  jsx: boolean;
+  typescript: boolean;
+}
+
+const stripJsComments = (content: string, { jsx, typescript }: JsScannerOptions): string =>
+  strip(content, { language: 'js-scanner', jsx, typescript, preserveNewlines: true });
+
+class JsScannerManipulator extends BaseManipulator {
+  private options: JsScannerOptions;
+
+  constructor(options: JsScannerOptions) {
+    super();
+    this.options = options;
+  }
+
+  removeComments(content: string): string {
+    return rtrimLines(stripJsComments(content, this.options));
+  }
+}
+
 // CSS has no `//` line comments, but its strip profile is the JavaScript one, so a bare
 // `//` — most often an unquoted `url(http://...)` — was cut as a comment together with the
 // rest of the line. Strip block comments only.
@@ -51,13 +84,16 @@ const stripCssComments = (content: string): string =>
     preserveNewlines: true,
   });
 
-// Scans block comments, quoted strings and unquoted `url(...)` calls in source order; only the
-// last are masked. Consuming block comments first means a `url(` mentioned inside one cannot
-// swallow the comment's `*/` and take the code after it along, while a real URL may still
-// contain `*/`. The `\s` in the lookahead stops `\s*` from backtracking into a quoted
-// `url( "...")`, whose body the strip profile already treats as a string. An unclosed `/*`
-// runs to the end of input, so the scan stays linear instead of re-searching from every `/*`.
-const CSS_URL_SCAN = /\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|url\(\s*(?!['"\s])[^)\n]*\)/gi;
+// Scans block comments, quoted strings, unquoted `url(...)` calls and `//` line comments in
+// source order; only the `url(...)` calls are masked. Consuming block comments first means a
+// `url(` mentioned inside one cannot swallow the comment's `*/` and take the code after it
+// along, while a real URL may still contain `*/`. Consuming a line comment keeps a `url(` in it
+// unmasked, so a call spanning lines cannot carry the comment's line break into a placeholder
+// that the comment then removes. The `\s` in the lookahead stops `\s*` from backtracking into a
+// quoted `url( "...")`, whose body the strip profile already treats as a string. An unclosed
+// `/*` runs to the end of input, so the scan stays linear instead of re-searching from every `/*`.
+const CSS_URL_SCAN =
+  /\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|url\(\s*(?!['"\s])[^)\n]*\)|\/\/[^\n]*/gi;
 
 // SCSS, Sass and Less do have `//` line comments, so block-only stripping is not an option,
 // but their strip profile cuts at the `//` of an unquoted `url(http://...)` or `url(//cdn...)`.
@@ -126,12 +162,15 @@ class HashCommentManipulator extends BaseManipulator {
     let inDouble = false;
     let heredocDelimiter: string | null = null;
     let heredocStripLeadingTabs = false;
+    let heredocCrlf = false;
     let blockScalarIndent: number | null = null;
 
     for (const line of lines) {
       if (heredocDelimiter !== null) {
         output.push(line);
-        const compareLine = heredocStripLeadingTabs ? line.replace(/^\t+/, '') : line;
+        // A heredoc opened on a CRLF line closes at `EOF\r`; in an LF file that CR is body text.
+        const bareLine = heredocCrlf && line.endsWith('\r') ? line.slice(0, -1) : line;
+        const compareLine = heredocStripLeadingTabs ? bareLine.replace(/^\t+/, '') : bareLine;
         if (compareLine === heredocDelimiter) heredocDelimiter = null;
         continue;
       }
@@ -156,6 +195,7 @@ class HashCommentManipulator extends BaseManipulator {
         const match = line.match(HEREDOC_START);
         if (match) {
           heredocStripLeadingTabs = match[1] === '-';
+          heredocCrlf = line.endsWith('\r');
           heredocDelimiter = match[3];
         }
       } else if (this.language === 'yaml' && !inSingle && !inDouble && YAML_BLOCK_SCALAR_START.test(processed.text)) {
@@ -232,7 +272,19 @@ class HashCommentManipulator extends BaseManipulator {
 // and a self-closing `<script ... />` is rejected by the lookbehind since it has no body.
 const SFC_SECTION =
   /<!--[\s\S]*?-->|<(script|style)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)(?<!\/)>([\s\S]*?)(<\/\1\s*>)/gi;
-const STYLE_LANG_ATTR = /\blang\s*=\s*["']?([\w-]+)/i;
+// One attribute of an opening tag: a name with an optional quoted or bare value. Walking
+// whole attributes keeps `data-lang="tsx"` or a `lang=` inside another attribute's value
+// from being read as the `lang` attribute.
+const TAG_ATTRIBUTE = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+
+const getLangAttribute = (attributes: string): string | undefined => {
+  for (const [, name, doubleQuoted, singleQuoted, bare] of attributes.matchAll(TAG_ATTRIBUTE)) {
+    if (name.toLowerCase() === 'lang') {
+      return (doubleQuoted ?? singleQuoted ?? bare)?.trim().toLowerCase();
+    }
+  }
+  return undefined;
+};
 
 // Vue and Svelte single-file components mix three languages. Running each language's
 // stripper over the whole file let the JavaScript one cut every `//` in the markup
@@ -266,10 +318,13 @@ class SfcManipulator extends BaseManipulator {
   }
 
   private stripSection(tagName: string, attributes: string, body: string): string {
+    const lang = getLangAttribute(attributes);
     if (tagName === 'script') {
-      return strip(body, { language: 'javascript', preserveNewlines: true });
+      // `lang="ts"` (or Svelte's `lang="typescript"`) turns JSX off so `<T>value` stays a type
+      // assertion; plain JS, `jsx` and `tsx` scripts keep it on. `tsx` is TypeScript too.
+      const isTs = lang === 'ts' || lang === 'typescript';
+      return stripJsComments(body, { jsx: !isTs, typescript: isTs || lang === 'tsx' });
     }
-    const lang = attributes.match(STYLE_LANG_ATTR)?.[1].toLowerCase();
     if (lang === 'scss' || lang === 'sass' || lang === 'less') {
       return stripCssPreprocessorComments(body);
     }
@@ -290,11 +345,11 @@ const manipulators: Record<string, FileManipulator> = {
   '.go': new StripCommentsManipulator('go'),
   '.html': new StripCommentsManipulator('html'),
   '.java': new StripCommentsManipulator('java'),
-  '.js': new StripCommentsManipulator('javascript'),
-  '.jsx': new StripCommentsManipulator('javascript'),
-  '.mjs': new StripCommentsManipulator('javascript'),
-  '.cjs': new StripCommentsManipulator('javascript'),
-  '.mjsx': new StripCommentsManipulator('javascript'),
+  '.js': new JsScannerManipulator({ jsx: true, typescript: false }),
+  '.jsx': new JsScannerManipulator({ jsx: true, typescript: false }),
+  '.mjs': new JsScannerManipulator({ jsx: true, typescript: false }),
+  '.cjs': new JsScannerManipulator({ jsx: true, typescript: false }),
+  '.mjsx': new JsScannerManipulator({ jsx: true, typescript: false }),
   '.kt': new StripCommentsManipulator('c'),
   '.less': new CssPreprocessorManipulator(),
   '.php': new StripCommentsManipulator('php'),
@@ -307,11 +362,11 @@ const manipulators: Record<string, FileManipulator> = {
   '.sol': new StripCommentsManipulator('c'),
   '.sql': new StripCommentsManipulator('sql'),
   '.swift': new StripCommentsManipulator('swift'),
-  '.ts': new StripCommentsManipulator('javascript'),
-  '.tsx': new StripCommentsManipulator('javascript'),
-  '.mts': new StripCommentsManipulator('javascript'),
-  '.cts': new StripCommentsManipulator('javascript'),
-  '.mtsx': new StripCommentsManipulator('javascript'),
+  '.ts': new JsScannerManipulator({ jsx: false, typescript: true }),
+  '.tsx': new JsScannerManipulator({ jsx: true, typescript: true }),
+  '.mts': new JsScannerManipulator({ jsx: false, typescript: true }),
+  '.cts': new JsScannerManipulator({ jsx: false, typescript: true }),
+  '.mtsx': new JsScannerManipulator({ jsx: true, typescript: true }),
   '.xml': new StripCommentsManipulator('xml'),
   '.yaml': new HashCommentManipulator('yaml'),
   '.yml': new HashCommentManipulator('yaml'),
@@ -319,6 +374,9 @@ const manipulators: Record<string, FileManipulator> = {
   '.vue': new SfcManipulator(),
   '.svelte': new SfcManipulator(),
 };
+
+// Extensions with a comment-removing manipulator, for tests that cover every language.
+export const supportedCommentExtensions: readonly string[] = Object.keys(manipulators);
 
 export const getFileManipulator = (filePath: string): FileManipulator | null => {
   // Match extensions case-insensitively so files with uppercase extensions

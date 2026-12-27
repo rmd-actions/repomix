@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { Parser } from 'web-tree-sitter';
 import { LanguageParser } from '../../../src/core/treeSitter/languageParser.js';
 import { RepomixError } from '../../../src/shared/errorHandle.js';
@@ -18,6 +18,8 @@ describe('LanguageParser', () => {
         { filePath: 'file.sol', expected: 'solidity' },
         { filePath: 'Contract.sol', expected: 'solidity' },
         { filePath: 'path/to/MyContract.sol', expected: 'solidity' },
+        { filePath: 'lib/my_app.ex', expected: 'elixir' },
+        { filePath: 'test/my_app_test.exs', expected: 'elixir' },
       ];
 
       for (const { filePath, expected } of testCases) {
@@ -35,10 +37,6 @@ describe('LanguageParser', () => {
   });
 
   describe('init / dispose', () => {
-    afterEach(() => {
-      vi.restoreAllMocks();
-    });
-
     it('throws RepomixError when used before init', async () => {
       const fresh = new LanguageParser();
       const error = await fresh.getParserForLang('javascript').catch((e) => e);

@@ -54,8 +54,8 @@ const defaultDeps = {
   getGitDiffs,
   getGitLogs,
   // Lazy-load packSkill to defer importing the skill module chain
-  // (skillSectionGenerators, skillStyle → Handlebars), which adds ~25ms
-  // to module loading. Only used when --skill-generate is active (non-default).
+  // (skillSectionGenerators, skillStyle, skillTechStack, writeSkillOutput).
+  // Only used when --skill-generate is active (non-default).
   packSkill: async (params: PackSkillParams) => {
     const { packSkill } = await import('./skill/packSkill.js');
     return packSkill(params);
@@ -101,7 +101,7 @@ export const pack = async (
 
   // Pre-fetch git file-change counts for sortOutputFiles while search and
   // collection are in flight, so the later sortOutputFiles call is a cache hit.
-  const sortDataPromise = deps.prefetchSortData(config).catch((error) => {
+  const sortDataPromise = deps.prefetchSortData(config, rootDirs).catch((error) => {
     logger.trace('Failed to prefetch sort data:', error);
   });
 
@@ -268,10 +268,18 @@ export const pack = async (
     // fast-path in `calculateMetrics`, which walks file contents through the output string
     // in order via `extractOutputWrapper`.
     await sortDataPromise;
-    const processedFiles = await deps.sortOutputFiles(filteredProcessedFiles, config);
+    const processedFiles = await deps.sortOutputFiles(filteredProcessedFiles, config, rootDirs);
     signal?.throwIfAborted();
 
     progressCallback('Generating output...');
+
+    // Build filePathsByRoot for multi-root tree generation
+    const filePathsByRoot: FilesByRoot[] | undefined = usesRootLabels(filePathStyle)
+      ? sortedFilePathsByDir.map(({ rootDir, filePaths }, index) => ({
+          rootLabel: rootLabels?.[index] ?? (path.basename(rootDir) || rootDir),
+          files: filePaths,
+        }))
+      : undefined;
 
     // Skill generation path — metrics not needed, return early (worker pool cleaned up by finally)
     if (config.skillGenerate !== undefined && options.skillDir) {
@@ -289,20 +297,13 @@ export const pack = async (
         safeFilePaths,
         skippedFiles: allSkippedFiles,
         progressCallback,
+        filePathsByRoot,
       });
       signal?.throwIfAborted();
 
       logMemoryUsage('Pack - End');
       return result;
     }
-
-    // Build filePathsByRoot for multi-root tree generation
-    const filePathsByRoot: FilesByRoot[] | undefined = usesRootLabels(filePathStyle)
-      ? sortedFilePathsByDir.map(({ rootDir, filePaths }, index) => ({
-          rootLabel: rootLabels?.[index] ?? (path.basename(rootDir) || rootDir),
-          files: filePaths,
-        }))
-      : undefined;
 
     // Ensure warm-up task completes before metrics calculation
     await metricsWarmupPromise;

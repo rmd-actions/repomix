@@ -5,10 +5,10 @@ import pc from 'picocolors';
 import { execGitShallowClone } from '../../core/git/gitCommand.js';
 import { downloadGitHubArchive, isArchiveDownloadSupported } from '../../core/git/gitHubArchive.js';
 import { getRemoteRefs } from '../../core/git/gitRemoteHandle.js';
-import { isGitHubRepository, parseGitHubRepoInfo, parseRemoteValue } from '../../core/git/gitRemoteParse.js';
+import { type ParsedRemoteValue, parseGitHubRepoInfo, parseRemoteValue } from '../../core/git/gitRemoteParse.js';
 import { isGitInstalled } from '../../core/git/gitRepositoryHandle.js';
 import { generateDefaultSkillNameFromUrl, generateProjectNameFromUrl } from '../../core/skill/skillUtils.js';
-import { RepomixError } from '../../shared/errorHandle.js';
+import { getErrorMessage, RepomixError } from '../../shared/errorHandle.js';
 import { logger } from '../../shared/logger.js';
 import { createSafeProgressCallback } from '../../shared/progressCallback.js';
 import type { RepomixProgressCallback } from '../../shared/types.js';
@@ -24,18 +24,9 @@ export const runRemoteAction = async (
   repoUrl: string,
   cliOptions: CliOptions,
   progressCallback?: RepomixProgressCallback,
-  deps = {
-    isGitInstalled,
-    execGitShallowClone,
-    getRemoteRefs,
-    runDefaultAction,
-    downloadGitHubArchive,
-    isGitHubRepository,
-    parseGitHubRepoInfo,
-    isArchiveDownloadSupported,
-    confirmRemoteConfigTrust,
-  },
+  overrideDeps: Partial<typeof defaultDeps> = {},
 ): Promise<DefaultActionRunnerResult> => {
+  const deps = { ...defaultDeps, ...overrideDeps };
   const reportProgress = createSafeProgressCallback(progressCallback);
   const { signal } = cliOptions;
 
@@ -49,6 +40,16 @@ export const runRemoteAction = async (
     );
   }
 
+  // Validate --skill-output up front too, so an empty or whitespace-only path fails before
+  // creating a temp dir, downloading/cloning, or prompting for remote config trust
+  if (
+    cliOptions.skillGenerate !== undefined &&
+    cliOptions.skillOutput !== undefined &&
+    !cliOptions.skillOutput.trim()
+  ) {
+    throw new RepomixError('--skill-output path cannot be empty');
+  }
+
   let tempDirPath = await createTempDirectory();
   let result: DefaultActionRunnerResult;
   let downloadMethod: 'archive' | 'git' = 'git';
@@ -60,7 +61,7 @@ export const runRemoteAction = async (
 
     if (shouldTryArchive) {
       // Try GitHub archive download first
-      const spinner = new Spinner('Downloading repository archive...', cliOptions);
+      const spinner = new deps.Spinner('Downloading repository archive...', cliOptions);
 
       try {
         spinner.start();
@@ -97,6 +98,15 @@ export const runRemoteAction = async (
         downloadMethod = 'archive';
         spinner.succeed('Repository archive downloaded successfully!');
         logger.log('');
+        // The archive ref is known to exist, so it splits the URL into ref and path
+        // the way ls-remote refs do on the clone path. The warning is best-effort and
+        // must not fail a download that already succeeded.
+        try {
+          const archiveRefs = repoInfoWithBranch.ref ? [repoInfoWithBranch.ref] : [];
+          warnIgnoredRemoteSubpath(parseRemoteValue(repoUrl, archiveRefs), archiveRefs);
+        } catch (error) {
+          logger.trace('Failed to check the remote URL for a path:', getErrorMessage(error));
+        }
       } catch (archiveError) {
         // A cancelled download must not fall back to cloning.
         if (signal?.aborted) {
@@ -104,7 +114,7 @@ export const runRemoteAction = async (
           throw signal.reason;
         }
         spinner.fail('Archive download failed, trying git clone...');
-        logger.trace('Archive download error:', (archiveError as Error).message);
+        logger.trace('Archive download error:', getErrorMessage(archiveError));
 
         // Clear the temp directory for git clone attempt
         await cleanupTempDirectory(tempDirPath);
@@ -120,7 +130,7 @@ export const runRemoteAction = async (
       downloadMethod = 'git';
     }
 
-    const trustRemoteConfig = cliOptions.remoteTrustConfig || process.env.REPOMIX_REMOTE_TRUST_CONFIG === 'true';
+    const trustRemoteConfig = cliOptions.remoteTrustConfig || deps.env.REPOMIX_REMOTE_TRUST_CONFIG === 'true';
 
     // When trusting a remote repo's config, confirm with the user first (unless
     // --force / non-interactive / already trusted). Throws if the user declines.
@@ -149,16 +159,16 @@ export const runRemoteAction = async (
       // Generate project name from URL for use in skill description
       skillProjectName = generateProjectNameFromUrl(repoUrl);
 
-      if (cliOptions.skillOutput) {
-        // Validate --skill-output is not empty or whitespace only
-        if (!cliOptions.skillOutput.trim()) {
-          throw new RepomixError('--skill-output path cannot be empty');
-        }
+      if (cliOptions.skillOutput !== undefined) {
         // Non-interactive mode: use provided path directly
-        skillDir = await resolveAndPrepareSkillDir(cliOptions.skillOutput, process.cwd(), cliOptions.force ?? false);
+        skillDir = await deps.resolveAndPrepareSkillDir(
+          cliOptions.skillOutput,
+          process.cwd(),
+          cliOptions.force ?? false,
+        );
       } else {
         // Interactive mode: prompt for skill location
-        const promptResult = await promptSkillLocation(skillName, process.cwd());
+        const promptResult = await deps.promptSkillLocation(skillName, process.cwd());
         skillDir = promptResult.skillDir;
       }
     }
@@ -204,7 +214,7 @@ export const runRemoteAction = async (
     if (!cliOptions.stdout && result.config.skillGenerate === undefined) {
       const outputFiles = result.packResult.outputFiles ?? [result.config.output.filePath];
       for (const outputFile of outputFiles) {
-        await copyOutputToCurrentDirectory(tempDirPath, process.cwd(), outputFile);
+        await deps.copyOutputToCurrentDirectory(tempDirPath, process.cwd(), outputFile);
       }
     }
 
@@ -221,6 +231,43 @@ export const runRemoteAction = async (
   return result;
 };
 
+// Characters that would break the quoted --include suggestion (quotes, shell
+// expansion, the comma separator, glob syntax) or the terminal (control codes).
+// `()` and `[]` are fine: --include escapes them, and they are inert in double
+// quotes, so Next.js paths like `app/(marketing)/[slug]` still get a suggestion.
+const UNSAFE_SUGGESTION_CHARS = /["'`$\\,*?{}!;&|<>]/;
+const isUnsafeForSuggestion = (path: string): boolean =>
+  UNSAFE_SUGGESTION_CHARS.test(path) || [...path].some((char) => char.charCodeAt(0) < 0x20 || char === '\x7f');
+
+/**
+ * A /tree/<ref>/<path> or /blob/<ref>/<path> URL still downloads and packs the
+ * whole repository, so say so instead of silently dropping the path (#433).
+ */
+const warnIgnoredRemoteSubpath = ({ subpath, remoteBranch }: ParsedRemoteValue, knownRefs: string[]): void => {
+  if (!subpath) {
+    return;
+  }
+  // Without a known ref, git-url-parse guesses the first segment is the ref, so a
+  // branch like `feature/x` would leave `x/...` in the path. Do not name a path
+  // (or suggest an --include) that may be wrong, or one that cannot be echoed safely.
+  if (!remoteBranch || !knownRefs.includes(remoteBranch) || isUnsafeForSuggestion(subpath.path)) {
+    logger.warn(
+      'The path in the remote URL is ignored, and the whole repository will be packed.\n' +
+        'To pack only part of it, use --include.',
+    );
+    return;
+  }
+  const includePattern = {
+    file: subpath.path,
+    directory: `${subpath.path}/**`,
+    unknown: `${subpath.path},${subpath.path}/**`,
+  }[subpath.kind];
+  logger.warn(
+    `The path "${subpath.path}" in the remote URL is ignored, and the whole repository will be packed.\n` +
+      `To pack only that path, add: --include "${includePattern}"`,
+  );
+};
+
 /**
  * Performs git clone operation with spinner and error handling
  */
@@ -232,6 +279,7 @@ const performGitClone = async (
     isGitInstalled: typeof isGitInstalled;
     getRemoteRefs: typeof getRemoteRefs;
     execGitShallowClone: typeof execGitShallowClone;
+    Spinner: typeof Spinner;
   },
   reportProgress: (message: string) => void = () => {},
 ): Promise<void> => {
@@ -250,8 +298,9 @@ const performGitClone = async (
 
   // Parse the remote URL with the refs information
   const parsedFields = parseRemoteValue(repoUrl, refs);
+  warnIgnoredRemoteSubpath(parsedFields, refs);
 
-  const spinner = new Spinner('Cloning repository...', cliOptions);
+  const spinner = new deps.Spinner('Cloning repository...', cliOptions);
 
   try {
     spinner.start();
@@ -311,6 +360,10 @@ export const copyOutputToCurrentDirectory = async (
   sourceDir: string,
   targetDir: string,
   outputFileName: string,
+  deps = {
+    mkdir: fs.mkdir,
+    copyFile: fs.copyFile,
+  },
 ): Promise<void> => {
   const sourcePath = path.resolve(sourceDir, outputFileName);
   const targetPath = path.resolve(targetDir, outputFileName);
@@ -326,9 +379,9 @@ export const copyOutputToCurrentDirectory = async (
     logger.trace(`Copying output file from: ${sourcePath} to: ${targetPath}`);
 
     // Create target directory if it doesn't exist
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    await deps.mkdir(path.dirname(targetPath), { recursive: true });
 
-    await fs.copyFile(sourcePath, targetPath);
+    await deps.copyFile(sourcePath, targetPath);
   } catch (error) {
     const nodeError = error as NodeJS.ErrnoException;
 
@@ -345,6 +398,24 @@ Please try one of the following:
       );
     }
 
-    throw new RepomixError(`Failed to copy output file: ${(error as Error).message}`);
+    throw new RepomixError(`Failed to copy output file: ${getErrorMessage(error)}`);
   }
+};
+
+// Declared after the helpers it references (copyOutputToCurrentDirectory) to avoid a TDZ error;
+// runRemoteAction only reads it at call time.
+const defaultDeps = {
+  isGitInstalled,
+  execGitShallowClone,
+  getRemoteRefs,
+  runDefaultAction,
+  downloadGitHubArchive,
+  parseGitHubRepoInfo,
+  isArchiveDownloadSupported,
+  confirmRemoteConfigTrust,
+  copyOutputToCurrentDirectory,
+  resolveAndPrepareSkillDir,
+  promptSkillLocation,
+  Spinner,
+  env: process.env,
 };

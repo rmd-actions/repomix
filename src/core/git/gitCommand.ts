@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { RepomixError } from '../../shared/errorHandle.js';
+import { getErrorMessage, RepomixError } from '../../shared/errorHandle.js';
 import { logger } from '../../shared/logger.js';
 import { redactErrorMessage, redactUrl } from '../../shared/urlRedact.js';
 
@@ -28,8 +28,9 @@ const execFileAsync = promisify(execFile);
 const GIT_UNTRUSTED_CONFIG_ARGS = ['-c', 'core.fsmonitor='];
 // git C-quotes bytes outside ASCII by default (core.quotePath=true), so a UTF-8
 // filename comes back as "\346\227\245...". Repomix prints those paths in the
-// git-logs section and uses them as the keys for output.git.sortByChanges, while
-// every other section uses the raw name, so ask git for the raw form.
+// git-logs and git-diffs sections and uses them as the keys for
+// output.git.sortByChanges, while every other section uses the raw name, so ask
+// git for the raw form.
 const GIT_RAW_PATH_ARGS = ['-c', 'core.quotePath=false'];
 const GIT_LOG_HARDENING_ARGS = ['--no-show-signature', '--no-ext-diff', '--no-textconv'];
 const GIT_DIFF_HARDENING_ARGS = ['--no-ext-diff', '--no-textconv'];
@@ -61,13 +62,16 @@ export const execGitLogFilenames = async (
       ...GIT_LOG_HARDENING_ARGS,
       '--pretty=format:',
       '--name-only',
+      // Paths relative to `directory`, limited to files under it, so a
+      // subdirectory target gets keys that match its own file paths.
+      '--relative',
       '-n',
       maxCommits.toString(),
     ]);
 
     return result.stdout.split('\n').filter(Boolean);
   } catch (error) {
-    logger.trace('Failed to get git log filenames:', (error as Error).message);
+    logger.trace('Failed to get git log filenames:', getErrorMessage(error));
     return [];
   }
 };
@@ -84,6 +88,7 @@ export const execGitDiff = async (
       '-C',
       directory,
       ...GIT_UNTRUSTED_CONFIG_ARGS,
+      ...GIT_RAW_PATH_ARGS,
       'diff',
       '--no-color', // Avoid ANSI color codes
       ...options,
@@ -95,7 +100,7 @@ export const execGitDiff = async (
 
     return result.stdout || '';
   } catch (error) {
-    logger.trace('Failed to execute git diff:', (error as Error).message);
+    logger.trace('Failed to execute git diff:', getErrorMessage(error));
     throw error;
   }
 };
@@ -109,7 +114,7 @@ export const execGitVersion = async (
     const result = await deps.execFileAsync('git', ['--version']);
     return result.stdout || '';
   } catch (error) {
-    logger.trace('Failed to execute git version:', (error as Error).message);
+    logger.trace('Failed to execute git version:', getErrorMessage(error));
     throw error;
   }
 };
@@ -130,7 +135,7 @@ export const execGitRevParse = async (
     ]);
     return result.stdout || '';
   } catch (error) {
-    logger.trace('Failed to execute git rev-parse:', (error as Error).message);
+    logger.trace('Failed to execute git rev-parse:', getErrorMessage(error));
     throw error;
   }
 };
@@ -263,7 +268,7 @@ export const execGitLog = async (
 
     return result.stdout || '';
   } catch (error) {
-    logger.trace('Failed to execute git log:', (error as Error).message);
+    logger.trace('Failed to execute git log:', getErrorMessage(error));
     throw error;
   }
 };
